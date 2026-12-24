@@ -235,6 +235,29 @@ pub struct CpuState {
 }
 
 impl CpuState {
+    #[must_use]
+    pub fn accumulator(&self) -> u8 {
+        self.accumulator
+    }
+
+    #[must_use]
+    pub fn register(&self, register: CpuRegister) -> u8 {
+        match register {
+            CpuRegister::X => self.x,
+            CpuRegister::Y => self.y,
+        }
+    }
+
+    #[must_use]
+    pub fn sp(&self) -> u8 {
+        self.sp
+    }
+
+    #[must_use]
+    pub fn pc(&self) -> u16 {
+        self.pc
+    }
+
     pub fn set_accumulator(&mut self, value: u8) -> &mut Self {
         self.accumulator = value;
         self
@@ -353,6 +376,22 @@ impl StepResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn getters_return_what_setters_store() {
+        let mut state = CpuState::default();
+        state
+            .set_accumulator(1)
+            .set_register(CpuRegister::X, 2)
+            .set_register(CpuRegister::Y, 3)
+            .set_sp(4)
+            .set_pc(5);
+        assert_eq!(state.accumulator(), 1);
+        assert_eq!(state.register(CpuRegister::X), 2);
+        assert_eq!(state.register(CpuRegister::Y), 3);
+        assert_eq!(state.sp(), 4);
+        assert_eq!(state.pc(), 5);
+    }
 
     #[test]
     fn set_flag_and_flag_round_trip() {
