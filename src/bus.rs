@@ -37,10 +37,23 @@ impl Effects {
         }
     }
 
+    pub fn dummy(&mut self, dummy: u16) -> &mut Self {
+        self.push(Effect::Read { addr: dummy })
+    }
+
+    pub fn read(&mut self, addr: u16) -> &mut Self {
+        self.push(Effect::Read { addr })
+    }
+
+    pub fn write(&mut self, addr: u16, value: u8) -> &mut Self {
+        self.push(Effect::Write { addr, value })
+    }
+
     /// Panics past 4 effects; no 6502 instruction does more.
-    pub fn push(&mut self, effect: Effect) {
+    fn push(&mut self, effect: Effect) -> &mut Self {
         self.buf[self.len as usize] = effect;
         self.len += 1;
+        self
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Effect> {

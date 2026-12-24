@@ -1,20 +1,116 @@
+/// Instruction Reference can be found here: https://www.nesdev.org/wiki/Instruction_reference
+///
 use std::ops::Add;
 
 use crate::{
-    bus::{Bus, Effect, Effects},
+    bus::{Bus, Effects},
     cpu::{
         AddressingMode, CpuRegister, CpuState, Cycles, InstructionLength, StepResult,
         instructions::{Instruction, Opcode, Operand},
     },
 };
 
-/// Read family: resolve the operand, read it, then apply `op` to a copy of the state.
-pub fn read_op<B: Bus>(
+type ReadOp = fn(&mut CpuState, u8) -> &mut CpuState;
+type ImpliedOp = fn(&mut CpuState) -> &mut CpuState;
+type RmwOp = fn(&mut CpuState, u8) -> u8;
+type StoreOp = fn(&CpuState) -> u8;
+
+enum Family {
+    Read(ReadOp),
+    Store(StoreOp),
+    Rmw(RmwOp),
+    Implied(ImpliedOp),
+}
+
+impl Family {
+    pub fn run<B: Bus>(self, instr: Instruction, state: &CpuState, bus: &B) -> StepResult {
+        match self {
+            Family::Read(op) => read_op(instr, state, bus, op),
+            Family::Store(op) => store_op(instr, state, bus, op),
+            Family::Rmw(_) => unimplemented!(),
+            Family::Implied(op) => implied_op(instr, state, op),
+        }
+    }
+
+    /// Cycles of an instruction in this family before any page-cross penalty.
+    /// The error is the mode the family has no timing for.
+    pub fn base_cycles(&self, mode: AddressingMode) -> Result<Cycles, AddressingMode> {
+        match self {
+            Family::Read(_) => Cycles::try_from(mode),
+            // Indexed stores always spend the fixup cycle, so there is no penalty on top.
+            Family::Store(_) => match mode {
+                AddressingMode::ZeroPage => Ok(Cycles(3)),
+                AddressingMode::ZeroPageIndexed(_) | AddressingMode::Absolute => Ok(Cycles(4)),
+                AddressingMode::AbsoluteIndexed(_) => Ok(Cycles(5)),
+                AddressingMode::IndirectX | AddressingMode::IndirectY => Ok(Cycles(6)),
+                _ => Err(mode),
+            },
+            // Indexed RMW always spends the fixup cycle too, so there is no penalty on top.
+            Family::Rmw(_) => match mode {
+                AddressingMode::Accumulator => Ok(Cycles(2)),
+                AddressingMode::ZeroPage => Ok(Cycles(5)),
+                AddressingMode::ZeroPageIndexed(_) | AddressingMode::Absolute => Ok(Cycles(6)),
+                AddressingMode::AbsoluteIndexed(_) => Ok(Cycles(7)),
+                _ => Err(mode),
+            },
+            Family::Implied(_) => match mode {
+                AddressingMode::Implicit => Ok(Cycles(2)),
+                _ => Err(mode),
+            },
+        }
+    }
+}
+
+/// Implied family: no operand and no bus access, only a change to a copy of the state.
+fn implied_op(instruction: Instruction, state: &CpuState, op: ImpliedOp) -> StepResult {
+    let mode = instruction.mode;
+    let mut next = *state;
+    next.add_pc(u16::from(InstructionLength::from(mode).get()));
+    op(&mut next);
+
+    let cycles = Family::Implied(op)
+        .base_cycles(mode)
+        .expect("implied modes always have a base cycle count");
+
+    StepResult::new(next).with_cycles(cycles).build()
+}
+
+fn store_op<B: Bus>(
     instruction: Instruction,
     state: &CpuState,
     bus: &B,
-    op: impl FnOnce(&mut CpuState, u8),
+    op: StoreOp,
 ) -> StepResult {
+    let mode = instruction.mode;
+    let operand = Operand::resolve(state, mode, bus);
+    let addr = operand.addr.expect("write modes always have an address");
+
+    let mut effects = Effects::new();
+
+    // Unlike reads, the CPU always does the dummy read in indexed modes: it cannot
+    // know yet whether the high byte needs fixing. A store never reads its target.
+    if let Some(dummy) = operand.dummy {
+        effects.dummy(dummy);
+    }
+
+    let mut next = *state;
+    next.add_pc(u16::from(InstructionLength::from(mode).get()));
+    let value = op(&next);
+
+    let cycles = Family::Store(op)
+        .base_cycles(mode)
+        .expect("write modes always have a base cycle count");
+
+    effects.write(addr, value);
+
+    StepResult::new(next)
+        .with_effects(effects)
+        .with_cycles(cycles)
+        .build()
+}
+
+/// Read family: resolve the operand, read it, then apply `op` to a copy of the state.
+fn read_op<B: Bus>(instruction: Instruction, state: &CpuState, bus: &B, op: ReadOp) -> StepResult {
     let mode = instruction.mode;
     let operand = Operand::resolve(state, mode, bus);
     let addr = operand.addr.expect("read modes always have an address");
@@ -24,9 +120,9 @@ pub fn read_op<B: Bus>(
     // Immediate operands are fetched with the instruction, not data accesses.
     if mode != AddressingMode::Immediate {
         if let Some(dummy) = operand.dummy.filter(|_| operand.page_crossed) {
-            effects.push(Effect::Read { addr: dummy });
+            effects.dummy(dummy);
         }
-        effects.push(Effect::Read { addr });
+        effects.read(addr);
     }
 
     let mut next = *state;
@@ -45,17 +141,38 @@ pub fn read_op<B: Bus>(
         .build()
 }
 
-pub fn execute<B: Bus>(instruction: Instruction, state: &CpuState, bus: &B) -> StepResult {
-    match instruction.opcode {
-        Opcode::LDA => read_op(instruction, state, bus, |s, v| {
-            s.set_accumulator(v).set_nz(v);
-        }),
-        Opcode::LDX => read_op(instruction, state, bus, |s, v| {
-            s.set_register(CpuRegister::X, v).set_nz(v);
-        }),
-        Opcode::LDY => read_op(instruction, state, bus, |s, v| {
-            s.set_register(CpuRegister::Y, v).set_nz(v);
-        }),
+pub fn execute<B: Bus>(instr: Instruction, state: &CpuState, bus: &B) -> StepResult {
+    match instr.opcode {
+        Opcode::LDA => Family::Read(|s, v| s.set_accumulator(v).set_nz(v)).run(instr, state, bus),
+        Opcode::LDX => {
+            Family::Read(|s, v| s.set_register(CpuRegister::X, v).set_nz(v)).run(instr, state, bus)
+        }
+        Opcode::LDY => {
+            Family::Read(|s, v| s.set_register(CpuRegister::Y, v).set_nz(v)).run(instr, state, bus)
+        }
+        Opcode::STX => Family::Store(|s| s.register(CpuRegister::X)).run(instr, state, bus),
+        Opcode::STY => Family::Store(|s| s.register(CpuRegister::Y)).run(instr, state, bus),
+        Opcode::STA => Family::Store(|s| s.accumulator()).run(instr, state, bus),
+        Opcode::TAX => Family::Implied(|s| {
+            let a = s.accumulator();
+            s.set_register(CpuRegister::X, a).set_nz(a)
+        })
+        .run(instr, state, bus),
+        Opcode::TAY => Family::Implied(|s| {
+            let a = s.accumulator();
+            s.set_register(CpuRegister::Y, a).set_nz(a)
+        })
+        .run(instr, state, bus),
+        Opcode::TXA => Family::Implied(|s| {
+            let x = s.register(CpuRegister::X);
+            s.set_accumulator(x).set_nz(x)
+        })
+        .run(instr, state, bus),
+        Opcode::TYA => Family::Implied(|s| {
+            let y = s.register(CpuRegister::Y);
+            s.set_accumulator(y).set_nz(y)
+        })
+        .run(instr, state, bus),
         other => todo!("executor for {other:?}"),
     }
 }
@@ -63,7 +180,49 @@ pub fn execute<B: Bus>(instruction: Instruction, state: &CpuState, bus: &B) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bus::Effect;
     use crate::cpu::CpuFlag;
+
+    #[test]
+    fn store_base_cycles_include_the_indexed_fixup() {
+        let store = Family::Store(|s| s.accumulator());
+        let cycles = |mode| store.base_cycles(mode).unwrap().get();
+        assert_eq!(cycles(AddressingMode::ZeroPage), 3);
+        assert_eq!(cycles(AddressingMode::Absolute), 4);
+        assert_eq!(cycles(AddressingMode::ZeroPageIndexed(CpuRegister::X)), 4);
+        assert_eq!(cycles(AddressingMode::AbsoluteIndexed(CpuRegister::X)), 5);
+        assert_eq!(cycles(AddressingMode::IndirectX), 6);
+        assert_eq!(cycles(AddressingMode::IndirectY), 6);
+        assert_eq!(
+            store.base_cycles(AddressingMode::Immediate).unwrap_err(),
+            AddressingMode::Immediate
+        );
+    }
+
+    #[test]
+    fn rmw_base_cycles_include_the_indexed_fixup() {
+        let rmw = Family::Rmw(|_, v| v);
+        let cycles = |mode| rmw.base_cycles(mode).unwrap().get();
+        assert_eq!(cycles(AddressingMode::Accumulator), 2);
+        assert_eq!(cycles(AddressingMode::ZeroPage), 5);
+        assert_eq!(cycles(AddressingMode::ZeroPageIndexed(CpuRegister::X)), 6);
+        assert_eq!(cycles(AddressingMode::Absolute), 6);
+        assert_eq!(cycles(AddressingMode::AbsoluteIndexed(CpuRegister::X)), 7);
+        assert_eq!(
+            rmw.base_cycles(AddressingMode::IndirectX).unwrap_err(),
+            AddressingMode::IndirectX
+        );
+    }
+
+    #[test]
+    fn read_base_cycles_exclude_the_page_cross_penalty() {
+        let read = Family::Read(|s, _| s);
+        let cycles = |mode| read.base_cycles(mode).unwrap().get();
+        assert_eq!(cycles(AddressingMode::Immediate), 2);
+        assert_eq!(cycles(AddressingMode::AbsoluteIndexed(CpuRegister::Y)), 4);
+        assert_eq!(cycles(AddressingMode::IndirectY), 5);
+        assert_eq!(cycles(AddressingMode::IndirectX), 6);
+    }
 
     struct MockBus(Vec<u8>);
 
@@ -105,6 +264,58 @@ mod tests {
 
     fn effects(result: &StepResult) -> Vec<Effect> {
         result.effects().iter().copied().collect()
+    }
+
+    fn store(opcode: u8, state: &CpuState, bus: &MockBus) -> StepResult {
+        Family::Store(|s| s.accumulator()).run(Instruction::try_from(opcode).unwrap(), state, bus)
+    }
+
+    #[test]
+    fn sta_absolute_writes_the_accumulator_and_advances_pc() {
+        let state = CpuState {
+            pc: 0x200,
+            accumulator: 0x42,
+            ..Default::default()
+        };
+        let mut bus = MockBus::new();
+        bus.load(0x200, &[0x8D, 0x00, 0x30]);
+
+        let result = store(0x8D, &state, &bus);
+
+        assert_eq!(
+            effects(&result),
+            vec![Effect::Write {
+                addr: 0x3000,
+                value: 0x42
+            }]
+        );
+        assert_eq!(result.state().pc, 0x203);
+        assert_eq!(result.cycles().get(), 4);
+    }
+
+    #[test]
+    fn sta_absolute_x_always_does_the_dummy_read_and_never_adds_a_cycle() {
+        let mut bus = MockBus::new();
+        bus.load(0x200, &[0x9D, 0xFF, 0x30]);
+        for (x, dummy, addr) in [(0x01, 0x3000, 0x3100), (0x00, 0x30FF, 0x30FF)] {
+            let state = CpuState {
+                pc: 0x200,
+                x,
+                accumulator: 0x07,
+                ..Default::default()
+            };
+
+            let result = store(0x9D, &state, &bus);
+
+            assert_eq!(
+                effects(&result),
+                vec![
+                    Effect::Read { addr: dummy },
+                    Effect::Write { addr, value: 0x07 }
+                ]
+            );
+            assert_eq!(result.cycles().get(), 5);
+        }
     }
 
     fn resolved(mode: AddressingMode, state: &CpuState, operand: &[u8]) -> Operand {
@@ -232,6 +443,45 @@ mod tests {
         assert_eq!(state.pc, 0x202);
         assert_eq!(result.cycles().get(), 2);
         assert!(effects(&result).is_empty());
+    }
+
+    #[test]
+    fn transfers_copy_the_register_set_nz_and_take_two_cycles() {
+        // (opcode, source, destination)
+        type Set = fn(&mut CpuState, u8);
+        type Get = fn(&CpuState) -> u8;
+        let cases: [(u8, Set, Get); 4] = [
+            (0xAA, |s, v| s.accumulator = v, |s| s.x), // TAX
+            (0xA8, |s, v| s.accumulator = v, |s| s.y), // TAY
+            (0x8A, |s, v| s.x = v, |s| s.accumulator), // TXA
+            (0x98, |s, v| s.y = v, |s| s.accumulator), // TYA
+        ];
+        for (opcode, set_source, destination) in cases {
+            for (value, zero, negative) in [
+                (0x00, true, false),
+                (0x80, false, true),
+                (0x42, false, false),
+            ] {
+                let mut bus = MockBus::new();
+                let mut before = state_at(0x200);
+                set_source(&mut before, value);
+                before.flags.set_flag(CpuFlag::Carry, true);
+
+                let result = run(&[opcode], &before, &mut bus);
+                let after = result.state();
+
+                assert_eq!(destination(after), value, "opcode {opcode:#04X}");
+                assert_eq!(after.flags.get_flag(CpuFlag::Zero), zero);
+                assert_eq!(after.flags.get_flag(CpuFlag::Negative), negative);
+                assert!(
+                    after.flags.get_flag(CpuFlag::Carry),
+                    "transfers leave C alone"
+                );
+                assert_eq!(after.pc, 0x201);
+                assert_eq!(result.cycles().get(), 2);
+                assert!(effects(&result).is_empty());
+            }
+        }
     }
 
     #[test]
