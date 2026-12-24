@@ -2,6 +2,7 @@ use crate::{
     bus::Bus,
     cpu::{AddressingMode, CpuRegister, CpuState, StepResult},
 };
+/// Instruction Reference can be found here: https://www.nesdev.org/wiki/Instruction_reference
 
 #[derive(Debug)]
 pub struct Operand {
