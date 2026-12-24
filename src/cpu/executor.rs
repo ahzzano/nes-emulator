@@ -173,6 +173,21 @@ pub fn execute<B: Bus>(instr: Instruction, state: &CpuState, bus: &B) -> StepRes
             s.set_accumulator(y).set_nz(y)
         })
         .run(instr, state, bus),
+        Opcode::AND => Family::Read(|s, v| {
+            let result = s.accumulator() & v;
+            s.set_accumulator(result).set_nz(result)
+        })
+        .run(instr, state, bus),
+        Opcode::ORA => Family::Read(|s, v| {
+            let result = s.accumulator() | v;
+            s.set_accumulator(result).set_nz(result)
+        })
+        .run(instr, state, bus),
+        Opcode::EOR => Family::Read(|s, v| {
+            let result = s.accumulator() ^ v;
+            s.set_accumulator(result).set_nz(result)
+        })
+        .run(instr, state, bus),
         other => todo!("executor for {other:?}"),
     }
 }
@@ -481,6 +496,36 @@ mod tests {
                 assert_eq!(result.cycles().get(), 2);
                 assert!(effects(&result).is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn and_ora_eor_combine_with_the_accumulator_and_set_only_nz() {
+        // (opcode, accumulator, operand, result, zero, negative)
+        let cases = [
+            (0x29, 0xF0, 0x3C, 0x30, false, false), // AND #imm
+            (0x29, 0xF0, 0x0F, 0x00, true, false),  // AND -> zero
+            (0x09, 0xF0, 0x0F, 0xFF, false, true),  // ORA #imm -> negative
+            (0x49, 0xFF, 0xFF, 0x00, true, false),  // EOR #imm -> zero
+            (0x49, 0x0F, 0xFF, 0xF0, false, true),  // EOR -> negative
+        ];
+        for (opcode, accumulator, operand, result, zero, negative) in cases {
+            let mut bus = MockBus::new();
+            let mut before = state_at(0x200);
+            before.accumulator = accumulator;
+            before.flags.set_flag(CpuFlag::Carry, true);
+            before.flags.set_flag(CpuFlag::Overflow, true);
+
+            let step = run(&[opcode, operand], &before, &mut bus);
+            let after = step.state();
+
+            assert_eq!(after.accumulator, result, "opcode {opcode:#04X}");
+            assert_eq!(after.flags.get_flag(CpuFlag::Zero), zero);
+            assert_eq!(after.flags.get_flag(CpuFlag::Negative), negative);
+            assert!(after.flags.get_flag(CpuFlag::Carry));
+            assert!(after.flags.get_flag(CpuFlag::Overflow));
+            assert_eq!(after.pc, 0x202);
+            assert_eq!(step.cycles().get(), 2);
         }
     }
 
