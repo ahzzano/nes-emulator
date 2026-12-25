@@ -18,6 +18,7 @@ pub trait Bus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
+    // What? What is even the point?
     Read { addr: u16 },
     Write { addr: u16, value: u8 },
 }
@@ -37,27 +38,54 @@ impl Effects {
         }
     }
 
-    pub fn dummy(&mut self, dummy: u16) -> &mut Self {
-        self.push(Effect::Read { addr: dummy })
-    }
-
-    pub fn read(&mut self, addr: u16) -> &mut Self {
-        self.push(Effect::Read { addr })
-    }
-
-    pub fn write(&mut self, addr: u16, value: u8) -> &mut Self {
-        self.push(Effect::Write { addr, value })
-    }
-
     /// Panics past 4 effects; no 6502 instruction does more.
-    fn push(&mut self, effect: Effect) -> &mut Self {
+    fn push(&mut self, effect: Effect) {
         self.buf[self.len as usize] = effect;
         self.len += 1;
-        self
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Effect> {
         self.buf[..self.len as usize].iter()
+    }
+}
+
+/// The only way `exec` touches the bus: values come from `peek`, and every data access
+/// is recorded for `store` to replay. A raw `Bus::read` is not reachable from here.
+pub struct BusBuffer<'a, B: Bus> {
+    bus: &'a B,
+    effects: Effects,
+}
+
+impl<'a, B: Bus> BusBuffer<'a, B> {
+    pub fn new(bus: &'a B) -> Self {
+        Self {
+            bus,
+            effects: Effects::new(),
+        }
+    }
+
+    /// Side-effect-free read that is not recorded (opcode/operand fetches).
+    pub fn peek(&self, addr: u16) -> u8 {
+        self.bus.peek(addr)
+    }
+
+    /// Peeks the value now and records the real read for `store` to replay.
+    pub fn read(&mut self, addr: u16) -> u8 {
+        self.effects.push(Effect::Read { addr });
+        self.bus.peek(addr)
+    }
+
+    /// Records a dummy read; it has side effects but its value is never used.
+    pub fn dummy(&mut self, addr: u16) {
+        self.effects.push(Effect::Read { addr });
+    }
+
+    pub fn write(&mut self, addr: u16, value: u8) {
+        self.effects.push(Effect::Write { addr, value });
+    }
+
+    pub fn effects(&self) -> Effects {
+        self.effects
     }
 }
 

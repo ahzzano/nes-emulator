@@ -9,6 +9,14 @@ pub mod executor;
 pub mod instructions;
 
 pub struct InstructionLength(u8);
+#[derive(Clone, Copy)]
+pub struct RawOpcode(u8);
+
+impl From<u8> for RawOpcode {
+    fn from(byte: u8) -> Self {
+        Self(byte)
+    }
+}
 
 impl InstructionLength {
     pub fn get(&self) -> u8 {
@@ -16,7 +24,7 @@ impl InstructionLength {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cycles(u8);
 
 impl Cycles {
@@ -75,24 +83,6 @@ impl From<AddressingMode> for InstructionLength {
             | AddressingMode::ZeroPage
             | AddressingMode::IndirectY => InstructionLength(2),
             AddressingMode::Implicit | AddressingMode::Accumulator => InstructionLength(1),
-        }
-    }
-}
-
-/// Base cycles of a read instruction in this mode. The error is the mode that has none.
-impl TryFrom<AddressingMode> for Cycles {
-    type Error = AddressingMode;
-
-    fn try_from(mode: AddressingMode) -> Result<Self, Self::Error> {
-        match mode {
-            AddressingMode::Immediate => Ok(Cycles(2)),
-            AddressingMode::ZeroPage => Ok(Cycles(3)),
-            AddressingMode::ZeroPageIndexed(_)
-            | AddressingMode::Absolute
-            | AddressingMode::AbsoluteIndexed(_) => Ok(Cycles(4)),
-            AddressingMode::IndirectY => Ok(Cycles(5)),
-            AddressingMode::IndirectX => Ok(Cycles(6)),
-            _ => Err(mode),
         }
     }
 }
@@ -174,7 +164,7 @@ impl Cpu {
         bus.peek(self.state.pc)
     }
 
-    pub fn decode(&self, opcode: u8) -> Result<Instruction, DecodeError> {
+    pub fn decode(&self, opcode: RawOpcode) -> Result<Instruction, DecodeError> {
         opcode.try_into()
     }
 
