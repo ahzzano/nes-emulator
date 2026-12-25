@@ -1,6 +1,6 @@
 /// Instruction Reference can be found here: https://www.nesdev.org/wiki/Instruction_reference
 ///
-use std::ops::Add;
+use std::ops::{Add, Sub};
 
 use crate::{
     bus::{Bus, Effects},
@@ -10,16 +10,22 @@ use crate::{
     },
 };
 
-type ReadOp = fn(&mut CpuState, u8) -> &mut CpuState;
-type ImpliedOp = fn(&mut CpuState) -> &mut CpuState;
-type RmwOp = fn(&mut CpuState, u8) -> u8;
-type StoreOp = fn(&CpuState) -> u8;
+/// Consumes one operand byte read from memory or the instruction stream (ADC, AND, LDA).
+/// Updates registers and flags on the state copy; nothing is written back to memory.
+type OperandFn = fn(&mut CpuState, u8) -> &mut CpuState;
+/// Works on registers only, with no operand and no bus access (TAX, INX, CLC).
+type RegisterFn = fn(&mut CpuState) -> &mut CpuState;
+/// Read-modify-write: receives the current value and returns the new one to write back
+/// (ASL, INC, ROR). Flags are set on the state copy by the function itself.
+type TransformFn = fn(&mut CpuState, u8) -> u8;
+/// Supplies the byte to write to the target address (STA, STX, STY). Never reads the target.
+type SourceFn = fn(&CpuState) -> u8;
 
 enum Family {
-    Read(ReadOp),
-    Store(StoreOp),
-    Rmw(RmwOp),
-    Implied(ImpliedOp),
+    Read(OperandFn),
+    Store(SourceFn),
+    Rmw(TransformFn),
+    Implied(RegisterFn),
 }
 
 impl Family {
@@ -27,7 +33,7 @@ impl Family {
         match self {
             Family::Read(op) => read_op(instr, state, bus, op),
             Family::Store(op) => store_op(instr, state, bus, op),
-            Family::Rmw(_) => unimplemented!(),
+            Family::Rmw(op) => rmw_op(instr, state, bus, op),
             Family::Implied(op) => implied_op(instr, state, op),
         }
     }
@@ -62,7 +68,7 @@ impl Family {
 }
 
 /// Implied family: no operand and no bus access, only a change to a copy of the state.
-fn implied_op(instruction: Instruction, state: &CpuState, op: ImpliedOp) -> StepResult {
+fn implied_op(instruction: Instruction, state: &CpuState, op: RegisterFn) -> StepResult {
     let mode = instruction.mode;
     let mut next = *state;
     next.add_pc(u16::from(InstructionLength::from(mode).get()));
@@ -79,7 +85,7 @@ fn store_op<B: Bus>(
     instruction: Instruction,
     state: &CpuState,
     bus: &B,
-    op: StoreOp,
+    op: SourceFn,
 ) -> StepResult {
     let mode = instruction.mode;
     let operand = Operand::resolve(state, mode, bus);
@@ -109,8 +115,55 @@ fn store_op<B: Bus>(
         .build()
 }
 
+/// Read-modify-write family: `op` sets flags on the copy of the state and returns the new value.
+/// Memory targets are read, written back unchanged (the 6502's dummy write), then written again.
+fn rmw_op<B: Bus>(
+    instruction: Instruction,
+    state: &CpuState,
+    bus: &B,
+    op: TransformFn,
+) -> StepResult {
+    let mode = instruction.mode;
+    let operand = Operand::resolve(state, mode, bus);
+
+    let mut next = *state;
+    next.add_pc(u16::from(InstructionLength::from(mode).get()));
+
+    let mut effects = Effects::new();
+    match operand.addr {
+        None => {
+            let result = op(&mut next, state.accumulator());
+            next.set_accumulator(result);
+        }
+        Some(addr) => {
+            // Indexed modes always do the dummy read: the high byte is fixed up after it.
+            if let Some(dummy) = operand.dummy {
+                effects.dummy(dummy);
+            }
+            effects.read(addr);
+            let old = bus.peek(addr);
+            effects.write(addr, old);
+            effects.write(addr, op(&mut next, old));
+        }
+    }
+
+    let cycles = Family::Rmw(op)
+        .base_cycles(mode)
+        .expect("rmw modes always have a base cycle count");
+
+    StepResult::new(next)
+        .with_effects(effects)
+        .with_cycles(cycles)
+        .build()
+}
+
 /// Read family: resolve the operand, read it, then apply `op` to a copy of the state.
-fn read_op<B: Bus>(instruction: Instruction, state: &CpuState, bus: &B, op: ReadOp) -> StepResult {
+fn read_op<B: Bus>(
+    instruction: Instruction,
+    state: &CpuState,
+    bus: &B,
+    op: OperandFn,
+) -> StepResult {
     let mode = instruction.mode;
     let operand = Operand::resolve(state, mode, bus);
     let addr = operand.addr.expect("read modes always have an address");
@@ -143,53 +196,63 @@ fn read_op<B: Bus>(instruction: Instruction, state: &CpuState, bus: &B, op: Read
 
 pub fn execute<B: Bus>(instr: Instruction, state: &CpuState, bus: &B) -> StepResult {
     match instr.opcode {
-        Opcode::LDA => Family::Read(|s, v| s.set_accumulator(v).set_nz(v)).run(instr, state, bus),
-        Opcode::LDX => {
-            Family::Read(|s, v| s.set_register(CpuRegister::X, v).set_nz(v)).run(instr, state, bus)
-        }
-        Opcode::LDY => {
-            Family::Read(|s, v| s.set_register(CpuRegister::Y, v).set_nz(v)).run(instr, state, bus)
-        }
-        Opcode::STX => Family::Store(|s| s.register(CpuRegister::X)).run(instr, state, bus),
-        Opcode::STY => Family::Store(|s| s.register(CpuRegister::Y)).run(instr, state, bus),
-        Opcode::STA => Family::Store(|s| s.accumulator()).run(instr, state, bus),
+        Opcode::LDA => Family::Read(|s, v| s.set_accumulator(v).set_nz(v)),
+        Opcode::LDX => Family::Read(|s, v| s.set_register(CpuRegister::X, v).set_nz(v)),
+        Opcode::LDY => Family::Read(|s, v| s.set_register(CpuRegister::Y, v).set_nz(v)),
+        Opcode::STX => Family::Store(|s| s.register(CpuRegister::X)),
+        Opcode::STY => Family::Store(|s| s.register(CpuRegister::Y)),
+        Opcode::STA => Family::Store(|s| s.accumulator()),
         Opcode::TAX => Family::Implied(|s| {
             let a = s.accumulator();
             s.set_register(CpuRegister::X, a).set_nz(a)
-        })
-        .run(instr, state, bus),
+        }),
         Opcode::TAY => Family::Implied(|s| {
             let a = s.accumulator();
             s.set_register(CpuRegister::Y, a).set_nz(a)
-        })
-        .run(instr, state, bus),
+        }),
         Opcode::TXA => Family::Implied(|s| {
             let x = s.register(CpuRegister::X);
             s.set_accumulator(x).set_nz(x)
-        })
-        .run(instr, state, bus),
+        }),
         Opcode::TYA => Family::Implied(|s| {
             let y = s.register(CpuRegister::Y);
             s.set_accumulator(y).set_nz(y)
-        })
-        .run(instr, state, bus),
+        }),
         Opcode::AND => Family::Read(|s, v| {
             let result = s.accumulator() & v;
             s.set_accumulator(result).set_nz(result)
-        })
-        .run(instr, state, bus),
+        }),
         Opcode::ORA => Family::Read(|s, v| {
             let result = s.accumulator() | v;
             s.set_accumulator(result).set_nz(result)
-        })
-        .run(instr, state, bus),
+        }),
         Opcode::EOR => Family::Read(|s, v| {
             let result = s.accumulator() ^ v;
             s.set_accumulator(result).set_nz(result)
-        })
-        .run(instr, state, bus),
+        }),
+        Opcode::ADC => Family::Read(|s, v| {
+            s.set_accumulator(
+                s.accumulator()
+                    .add(v)
+                    .add(s.flag(super::CpuFlag::Carry) as u8),
+            )
+        }),
+        Opcode::SBC => Family::Read(|s, v| {
+            s.set_accumulator(
+                s.accumulator()
+                    .sub(v)
+                    .sub(!s.flag(super::CpuFlag::Carry) as u8),
+            )
+        }),
+        Opcode::INC => Family::Rmw(|_, v| v.wrapping_add(1)),
+        Opcode::DEC => Family::Rmw(|_, v| v.wrapping_sub(1)),
+        Opcode::INX => Family::Implied(|s| s.set_register(CpuRegister::X, s.x.add(1))),
+        Opcode::DEX => Family::Implied(|s| s.set_register(CpuRegister::X, s.x.sub(1))),
+        Opcode::INY => Family::Implied(|s| s.set_register(CpuRegister::Y, s.y.add(1))),
+        Opcode::DEY => Family::Implied(|s| s.set_register(CpuRegister::Y, s.y.sub(1))),
         other => todo!("executor for {other:?}"),
     }
+    .run(instr, state, bus)
 }
 
 #[cfg(test)]
@@ -227,6 +290,70 @@ mod tests {
             rmw.base_cycles(AddressingMode::IndirectX).unwrap_err(),
             AddressingMode::IndirectX
         );
+    }
+
+    fn rmw(opcode: u8, state: &CpuState, bus: &MockBus) -> StepResult {
+        // Increment, setting Z.
+        Family::Rmw(|s, v| {
+            let r = v.wrapping_add(1);
+            s.set_nz(r);
+            r
+        })
+        .run(Instruction::try_from(opcode).unwrap(), state, bus)
+    }
+
+    #[test]
+    fn rmw_memory_writes_the_old_value_back_then_the_new_one() {
+        let mut bus = MockBus::new();
+        bus.load(0x200, &[0x0E, 0x00, 0x30]); // ASL abs, decoded only for its mode
+        bus.load(0x3000, &[0xFF]);
+
+        let result = rmw(0x0E, &state_at(0x200), &bus);
+
+        assert_eq!(
+            effects(&result),
+            vec![
+                Effect::Read { addr: 0x3000 },
+                Effect::Write {
+                    addr: 0x3000,
+                    value: 0xFF
+                },
+                Effect::Write {
+                    addr: 0x3000,
+                    value: 0x00
+                }
+            ]
+        );
+        assert!(result.state().flags.get_flag(CpuFlag::Zero));
+        assert_eq!(result.state().pc, 0x203);
+        assert_eq!(result.cycles().get(), 6);
+    }
+
+    #[test]
+    fn rmw_absolute_x_does_the_dummy_read_and_takes_seven_cycles() {
+        let mut bus = MockBus::new();
+        bus.load(0x200, &[0x1E, 0xFF, 0x30]); // ASL abs,X
+        let mut state = state_at(0x200);
+        state.x = 1;
+
+        let result = rmw(0x1E, &state, &bus);
+
+        assert_eq!(effects(&result).len(), 4);
+        assert_eq!(effects(&result)[0], Effect::Read { addr: 0x3000 });
+        assert_eq!(result.cycles().get(), 7);
+    }
+
+    #[test]
+    fn rmw_accumulator_updates_the_register_with_no_bus_effects() {
+        let mut state = state_at(0x200);
+        state.accumulator = 0x41;
+
+        let result = rmw(0x0A, &state, &MockBus::new()); // ASL A
+
+        assert_eq!(result.state().accumulator, 0x42);
+        assert!(effects(&result).is_empty());
+        assert_eq!(result.state().pc, 0x201);
+        assert_eq!(result.cycles().get(), 2);
     }
 
     #[test]
