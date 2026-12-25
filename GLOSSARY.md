@@ -15,3 +15,6 @@
 | **Tick** | Advance the PPU (3 dots per CPU cycle, NTSC) or APU (1 per CPU cycle). No step/store; they mutate themselves. |
 | **Backend** | Presentation layer (Raylib, SDL): `present(&Framebuffer)`, `queue_audio(&[f32])`, `poll_input()`. The core never imports it. |
 | **Save state** | Whole-machine snapshot (CPU, RAM, PPU, APU, mapper) taken only between instructions. Header: magic + version + ROM CRC32. Excludes framebuffer and audio buffer. |
+| **RawOpcode** | The opcode byte as fetched, before decoding. `Opcode`, `AddressingMode`, `Cycles` and `Instruction` each convert from it with `TryFrom<RawOpcode>`. |
+| **Base cycles** | Cycles of an opcode before the page-cross and branch-taken penalties; indexed stores and read-modify-writes already include the fixup cycle. Stored on `Instruction.cycles` from the `BASE_CYCLES` table. The executor adds penalties to get `StepResult.cycles`. |
+| **Decode agreement** | The `Opcode`, `AddressingMode` and `Cycles` conversions accept exactly the same bytes: 155 valid opcodes (151 official + 4 unofficial NOPs). `xxxxxx11` bytes fail with `IllegalOpcode`, other invalid bytes with `UnknownOpcode`. A test enforces it. |
