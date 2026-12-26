@@ -18,7 +18,6 @@ pub trait Bus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
-    // What? What is even the point?
     Read { addr: u16 },
     Write { addr: u16, value: u8 },
 }
@@ -40,6 +39,10 @@ impl Effects {
 
     /// Panics past 4 effects; no 6502 instruction does more.
     fn push(&mut self, effect: Effect) {
+        assert!(
+            self.len < 4,
+            "an instruction recorded more than 4 bus effects"
+        );
         self.buf[self.len as usize] = effect;
         self.len += 1;
     }
@@ -117,6 +120,21 @@ impl Bus for SystemBus {
     fn write(&mut self, addr: u16, value: u8) {
         match addr {
             _ => self.memory.write(addr, value),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "more than 4 bus effects")]
+    fn a_fifth_effect_panics_with_a_clear_message() {
+        let bus = SystemBus::new();
+        let mut buffer = BusBuffer::new(&bus);
+        for _ in 0..5 {
+            buffer.dummy(0);
         }
     }
 }
