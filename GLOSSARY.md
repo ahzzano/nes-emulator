@@ -9,12 +9,16 @@
 | **Step** | Fetch → decode → exec. Pure over the CPU: `step(&Cpu, &dyn Bus, Option<Interrupt>) -> Result<StepResult, CpuError>`. Changes nothing. |
 | **StepResult** | `{ before, after, instruction, effects, cycles }`. `cycles` is final, including page-cross and branch penalties. `Display` prints a nestest-style trace line. |
 | **Executor** | A function that turns an **Instruction**, the **CpuState** and the **Bus** into a **StepResult**. One per access shape (read, write, read-modify-write, implied, branch, control), parametrized by the instruction's own operation. |
-| **Operand** | The address an instruction acts on, if it has one, and whether resolving it crossed a page. |
+| **Operand** | What an instruction acts on: nothing, the accumulator, an immediate byte, a memory address (possibly indexed), or a branch target. |
 | **Store** | The fourth phase. `store(&mut Cpu, &mut Bus, StepResult)` replays read effects, then write effects, then sets `CpuState` to `after`. |
 | **Machine** | Owns Cpu, Bus, Ppu, Apu. Drives the loop, adds DMA stall cycles, routes interrupt lines, ticks PPU/APU. |
 | **Tick** | Advance the PPU (3 dots per CPU cycle, NTSC) or APU (1 per CPU cycle). No step/store; they mutate themselves. |
 | **Backend** | Presentation layer (Raylib, SDL): `present(&Framebuffer)`, `queue_audio(&[f32])`, `poll_input()`. The core never imports it. |
 | **Save state** | Whole-machine snapshot (CPU, RAM, PPU, APU, mapper) taken only between instructions. Header: magic + version + ROM CRC32. Excludes framebuffer and audio buffer. |
-| **RawOpcode** | The opcode byte as fetched, before decoding. `Opcode`, `AddressingMode`, `Cycles` and `Instruction` each convert from it with `TryFrom<RawOpcode>`. |
+| **RawOpcode** | The opcode byte as fetched, before decoding. `Opcode`, `AddressingMode` and `Cycles` each convert from it with `TryFrom<RawOpcode>`; `RawOpcode::to_instruction(&state, &bus)` builds the **Instruction**, which owns its resolved **Operand**. |
 | **Base cycles** | Cycles of an opcode before the page-cross and branch-taken penalties; indexed stores and read-modify-writes already include the fixup cycle. Stored on `Instruction.cycles` from the `BASE_CYCLES` table. The executor adds penalties to get `StepResult.cycles`. |
 | **Decode agreement** | The `Opcode`, `AddressingMode` and `Cycles` conversions accept exactly the same bytes: 155 valid opcodes (151 official + 4 unofficial NOPs). `xxxxxx11` bytes fail with `IllegalOpcode`, other invalid bytes with `UnknownOpcode`. A test enforces it. |
+| **MachineBuffer** | What one instruction runs against: a copy of the `CpuState`, a `BusBuffer`, and the resolved `Operand`. Ops change the state and touch memory only through it (`cpu`/`cpu_mut`, `bus`/`bus_mut`, `operand_*`, `stack_*`, `branch_if`). |
+| **BusBuffer** | Wraps the bus for one instruction: values come from `peek`, every data access is recorded as an `Effect` for `store` to replay. |
+| **Op** | The per-instruction logic, `fn(&mut MachineBuffer<B>)`. Reads and writes its own operand; takes and returns no byte. |
+| **Family** | How an instruction touches the bus (`Read`, `Store`, `Rmw`, `Implied`, `Control`, `Branch`). Owns the dummy reads, cycle penalties and the `StepResult`; the `Op` owns everything else. |

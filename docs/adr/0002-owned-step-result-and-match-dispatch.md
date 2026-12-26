@@ -1,8 +1,10 @@
 # Owned StepResult, generic executors, match dispatch
 
+Status: accepted. The per-instruction operation is superseded by ADR 0003: it now takes a `MachineBuffer` instead of `&mut CpuState`.
+
 `exec` must return a `StepResult` that outlives the call and does not borrow the CPU, otherwise `store(&mut Cpu, …)` cannot run while the result is alive (ADR 0001). So `StepResult` owns its data (`before`, `after`, `instruction`, `effects`, final `cycles`) and has no lifetime. Effects live in a fixed array of 4, dummy accesses included, because dummy reads have side effects on `$2002`/`$4016`. Opcode and operand fetches use `peek` and are not effects.
 
-Executors are `fn<B: Bus>(Instruction, &CpuState, &B) -> StepResult`, one per memory access shape (read, write, read-modify-write, implied, branch, control), selected by a `match` on `Opcode`. Each family takes the pure per-instruction operation as a parameter, so the effect recording, dummy accesses and cycle rules exist once per family. A shared `resolve(&CpuState, &Instruction, &B) -> Operand` turns the addressing mode into `{ addr: Option<u16>, page_crossed: bool, dummy: Option<u16> }`, where `dummy` is the address of the wasted read on indexed modes. Cycle penalties (page cross, taken branch) are applied inside the executor, so `cycles` is final when `exec` returns; branches are ordinary executors.
+Executors are `fn<B: Bus>(Instruction, &CpuState, &B) -> StepResult`, one per memory access shape (read, write, read-modify-write, implied, branch, control), selected by a `match` on `Opcode`. Each family takes the pure per-instruction operation as a parameter, so the effect recording, dummy accesses and cycle rules exist once per family. A shared `resolve(&CpuState, &Instruction, &B) -> Operand` turns the addressing mode into an `Operand` enum (`None`, `Accumulator`, `Immediate`, `Memory`, `Branch`); indexed `Memory` carries the address of the wasted read and whether indexing crossed a page. Cycle penalties (page cross, taken branch) are applied inside the executor, so `cycles` is final when `exec` returns; branches are ordinary executors.
 
 ## Considered Options
 

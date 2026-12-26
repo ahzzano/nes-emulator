@@ -13,7 +13,7 @@ When implementing certain things, always consult the technical documentation
 ## Docs
 
 - Domain terms: `GLOSSARY.md`
-- Decisions and invariants: `docs/adr/`. Read before touching `src/cpu/` or `src/bus.rs`.
+- Decisions and invariants: `docs/adr/`. Read before touching `src/cpu/` or `src/bus.rs`. Executor design: `docs/adr/0003-machine-buffer-ops.md`.
 
 ## Checks
 
