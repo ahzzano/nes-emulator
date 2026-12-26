@@ -123,7 +123,7 @@ enum Family {
 }
 
 impl Family {
-    pub fn run<B: Bus>(
+    pub(crate) fn run<B: Bus>(
         self,
         op: Op<B>,
         instr: Instruction,
@@ -241,7 +241,7 @@ fn compare<B: Bus>(s: &mut MachineBuffer<B>, lhs: u8, rhs: u8) {
         .set_nz(diff);
 }
 
-pub fn execute<B: Bus>(instr: Instruction, state: &CpuState, bus: &B) -> StepResult {
+pub(crate) fn execute<B: Bus>(instr: Instruction, state: &CpuState, bus: &B) -> StepResult {
     let (family, op): (Family, Op<B>) = match instr.opcode {
         Opcode::LDA => (Family::Read, |m| {
             let v = m.operand_read();

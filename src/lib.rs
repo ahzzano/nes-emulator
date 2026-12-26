@@ -1,3 +1,5 @@
+#![warn(unreachable_pub)]
+
 pub mod apu;
 pub mod bus;
 pub mod cpu;

@@ -5,7 +5,7 @@ use crate::{
     cpu::instructions::{DecodeError, Instruction},
 };
 
-pub mod executor;
+pub(crate) mod executor;
 pub mod instructions;
 pub mod operand;
 
