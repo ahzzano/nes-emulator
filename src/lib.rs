@@ -19,9 +19,10 @@ impl NES {
     }
 
     pub fn new() -> Self {
+        let bus = bus::SystemBus::new();
         Self {
-            cpu: cpu::Cpu::new(),
-            bus: bus::SystemBus::new(),
+            cpu: cpu::Cpu::new(&bus),
+            bus,
         }
     }
 }

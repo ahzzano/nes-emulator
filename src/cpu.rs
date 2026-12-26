@@ -122,6 +122,8 @@ impl From<CpuFlag> for u8 {
     }
 }
 
+const RESET_VECTOR: u16 = 0xFFFC;
+
 pub struct Cpu {
     state: CpuState,
 }
@@ -130,25 +132,24 @@ impl Cpu {
     /// Instantiates a new Cpu instance
     ///
     /// Default values specified in https://www.nesdev.org/wiki/CPU_power_up_state
-    pub fn new() -> Self {
-        Self {
-            state: CpuState {
-                sp: 0xFD,
-                pc: 0xFFFC,
-                ..CpuState::default()
-            },
-        }
+    pub fn new(bus: &impl Bus) -> Self {
+        let mut state = CpuState {
+            sp: 0xFD,
+            ..CpuState::default()
+        };
+        state.set_pc(bus.peek16(RESET_VECTOR));
+        Self { state }
     }
 
+    /// Jumps to the address stored at the reset vector, sets I and drops SP by 3.
     #[must_use]
-    pub fn reset(self) -> Self {
-        Self {
-            state: CpuState {
-                sp: self.state.sp.wrapping_sub(3),
-                pc: 0xFFFC,
-                ..self.state
-            },
-        }
+    pub fn reset(self, bus: &impl Bus) -> Self {
+        let mut state = self.state;
+        state
+            .set_sp(state.sp.wrapping_sub(3))
+            .set_pc(bus.peek16(RESET_VECTOR))
+            .set_flag(CpuFlag::InterruptDisable, true);
+        Self { state }
     }
 
     #[must_use]
@@ -366,6 +367,36 @@ impl StepResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bus::SystemBus;
+
+    fn bus_with_reset_vector(target: u16) -> SystemBus {
+        let mut bus = SystemBus::new();
+        let [lo, hi] = target.to_le_bytes();
+        bus.write(RESET_VECTOR, lo);
+        bus.write(RESET_VECTOR + 1, hi);
+        bus
+    }
+
+    #[test]
+    fn new_loads_pc_from_the_reset_vector() {
+        let cpu = Cpu::new(&bus_with_reset_vector(0x8000));
+        assert_eq!(cpu.context().pc, 0x8000);
+        assert_eq!(cpu.context().sp, 0xFD);
+    }
+
+    #[test]
+    fn reset_loads_pc_from_the_vector_drops_sp_and_sets_interrupt_disable() {
+        let mut cpu = Cpu::new(&bus_with_reset_vector(0x8000));
+        let mut state = cpu.context();
+        state.set_flag(CpuFlag::InterruptDisable, false);
+        cpu.apply(state);
+
+        let cpu = cpu.reset(&bus_with_reset_vector(0xC000));
+
+        assert_eq!(cpu.context().pc, 0xC000);
+        assert_eq!(cpu.context().sp, 0xFA);
+        assert!(cpu.context().flag(CpuFlag::InterruptDisable));
+    }
 
     #[test]
     fn getters_return_what_setters_store() {
