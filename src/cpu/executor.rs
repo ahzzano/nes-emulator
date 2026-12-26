@@ -1,165 +1,102 @@
 /// Instruction Reference can be found here: https://www.nesdev.org/wiki/Instruction_reference
 ///
-use std::ops::Add;
-
 use crate::{
-    bus::{Bus, BusBuffer, Effects},
+    bus::{Bus, BusBuffer},
     cpu::{
         AddressingMode, CpuFlag, CpuRegister, CpuState, InstructionLength, StepResult,
-        instructions::{Instruction, Opcode, Operand},
+        instructions::{Instruction, Opcode},
+        operand::Operand,
     },
 };
 
 /// The CPU state copy and the bus buffer an instruction works on. Two lifetimes: the
 /// buffer holds a borrow of the bus (`'b`) that outlives this short `&mut` (`'a`).
-pub struct MachineBuffer<'a, 'b, B: Bus>(
-    &'a mut CpuState,
-    &'a mut BusBuffer<'b, B>,
-    Operand,
-    AddressingMode,
-);
+pub struct MachineBuffer<'a, 'b, B: Bus> {
+    state: &'a mut CpuState,
+    bus: &'a mut BusBuffer<'b, B>,
+    operand: Operand,
+    /// Set by `branch_if` when a branch is taken.
+    branch_taken: bool,
+}
 
 impl<'a, 'b, B: Bus> MachineBuffer<'a, 'b, B> {
-    pub fn new(
-        state: &'a mut CpuState,
-        bus: &'a mut BusBuffer<'b, B>,
-        operand: Operand,
-        mode: AddressingMode,
-    ) -> Self {
-        Self(state, bus, operand, mode)
+    pub fn new(state: &'a mut CpuState, bus: &'a mut BusBuffer<'b, B>, operand: Operand) -> Self {
+        Self {
+            state,
+            bus,
+            operand,
+            branch_taken: false,
+        }
     }
 
     // Operand Related Functions
 
-    /// Reads the instruction's operand. Immediate operands are fetched with the
-    /// instruction, not data accesses, so they are not recorded.
+    /// The resolved target address (jump target, branch target, memory operand).
+    pub fn operand_addr(&self) -> u16 {
+        self.operand.addr()
+    }
+
+    /// Reads the instruction's operand (see `Operand::read`).
     pub fn operand_read(&mut self) -> u8 {
-        let addr = self.2.addr.expect("this mode always has an address");
-        if self.3 == AddressingMode::Immediate {
-            self.bus_peek(addr)
-        } else {
-            self.bus_read(addr)
-        }
+        self.operand.read(self)
     }
 
-    /// Writes to the instruction's target address.
+    /// Writes to the instruction's target address (see `Operand::write`).
     pub fn operand_write(&mut self, value: u8) {
-        let addr = self.2.addr.expect("this mode always has an address");
-        self.bus_write(addr, value);
+        self.operand.write(self, value);
     }
 
-    /// Read-modify-write on the operand: `f(machine, old) -> new`. Memory targets are written
-    /// back unchanged (the 6502's dummy write) before the new value; with no address (accumulator
-    /// mode) the target is A and the bus is untouched.
+    /// Read-modify-write on the operand: `f(machine, old) -> new` (see `Operand::rmw`).
     pub fn operand_rmw(&mut self, f: impl FnOnce(&mut Self, u8) -> u8) {
-        if self.2.addr.is_some() {
-            let old = self.operand_read();
-            let new = f(self, old);
-            self.operand_write(old);
-            self.operand_write(new);
-        } else {
-            let old = self.cpu_accumulator();
-            let new = f(self, old);
-            self.cpu_set_accumulator(new);
-        }
+        self.operand.rmw(self, f);
     }
 
     /// The state as the instruction has left it so far.
     pub fn cpu_state(&self) -> CpuState {
-        *self.0
+        *self.state
+    }
+
+    // Control Flow Related Functions
+
+    /// Jumps to the branch target when `condition` holds, and records that it was taken.
+    pub fn branch_if(&mut self, condition: bool) {
+        if condition {
+            let target = self.operand_addr();
+            self.cpu_mut().set_pc(target);
+            self.branch_taken = true;
+        }
+    }
+
+    pub fn stack_push(&mut self, value: u8) {
+        let sp = self.cpu().sp();
+        self.bus_mut().write(0x0100 | u16::from(sp), value);
+        self.cpu_mut().set_sp(sp.wrapping_sub(1));
+    }
+
+    pub fn stack_pull(&mut self) -> u8 {
+        let sp = self.cpu().sp().wrapping_add(1);
+        self.cpu_mut().set_sp(sp);
+        self.bus_mut().read(0x0100 | u16::from(sp))
     }
 
     // Bus Related Functions
 
-    /// Side-effect-free read that is not recorded (opcode/operand fetches).
-    pub fn bus_peek(&self, addr: u16) -> u8 {
-        self.1.peek(addr)
+    pub fn bus(&self) -> &BusBuffer<'b, B> {
+        self.bus
     }
 
-    /// Peeks the value now and records the real read for `store` to replay.
-    pub fn bus_read(&mut self, addr: u16) -> u8 {
-        self.1.read(addr)
-    }
-
-    /// Records a dummy read; it has side effects but its value is never used.
-    pub fn bus_dummy(&mut self, addr: u16) {
-        self.1.dummy(addr);
-    }
-
-    pub fn bus_write(&mut self, addr: u16, value: u8) {
-        self.1.write(addr, value);
-    }
-
-    pub fn bus_effects(&self) -> Effects {
-        self.1.effects()
+    pub fn bus_mut(&mut self) -> &mut BusBuffer<'b, B> {
+        self.bus
     }
 
     // CPU State Related Functions
 
-    pub fn cpu_accumulator(&self) -> u8 {
-        self.0.accumulator()
+    pub fn cpu(&self) -> &CpuState {
+        self.state
     }
 
-    pub fn cpu_register(&self, register: CpuRegister) -> u8 {
-        self.0.register(register)
-    }
-
-    pub fn cpu_sp(&self) -> u8 {
-        self.0.sp()
-    }
-
-    pub fn cpu_pc(&self) -> u16 {
-        self.0.pc()
-    }
-
-    pub fn cpu_flag(&self, flag: CpuFlag) -> bool {
-        self.0.flag(flag)
-    }
-
-    /// Status byte as pushed to the stack (see `CpuState::flags_for_push`).
-    pub fn cpu_flags_for_push(&self, brk: bool) -> u8 {
-        self.0.flags_for_push(brk)
-    }
-
-    pub fn cpu_set_accumulator(&mut self, value: u8) -> &mut Self {
-        self.0.set_accumulator(value);
-        self
-    }
-
-    pub fn cpu_set_register(&mut self, register: CpuRegister, value: u8) -> &mut Self {
-        self.0.set_register(register, value);
-        self
-    }
-
-    pub fn cpu_set_sp(&mut self, value: u8) -> &mut Self {
-        self.0.set_sp(value);
-        self
-    }
-
-    pub fn cpu_set_pc(&mut self, value: u16) -> &mut Self {
-        self.0.set_pc(value);
-        self
-    }
-
-    pub fn cpu_add_pc(&mut self, offset: u16) -> &mut Self {
-        self.0.add_pc(offset);
-        self
-    }
-
-    pub fn cpu_set_nz(&mut self, value: u8) -> &mut Self {
-        self.0.set_nz(value);
-        self
-    }
-
-    pub fn cpu_set_flag(&mut self, flag: CpuFlag, value: bool) -> &mut Self {
-        self.0.set_flag(flag, value);
-        self
-    }
-
-    /// Restores flags pulled from the stack (see `CpuState::restore_flags`).
-    pub fn cpu_restore_flags(&mut self, value: u8) -> &mut Self {
-        self.0.restore_flags(value);
-        self
+    pub fn cpu_mut(&mut self) -> &mut CpuState {
+        self.state
     }
 }
 
@@ -177,8 +114,12 @@ enum Family {
     Store,
     /// Reads, then writes back the old and the new value (ASL, INC, ROR).
     Rmw,
-    /// Registers only, no operand and no bus access (TAX, INX, CLC).
+    /// Registers and the stack, no operand (TAX, INX, CLC, PHA, RTS).
     Implied,
+    /// Sets PC from its operand (JMP, JSR).
+    Control,
+    /// Sets PC to the target when a condition holds; a taken branch costs extra cycles.
+    Branch,
 }
 
 impl Family {
@@ -189,21 +130,24 @@ impl Family {
         state: &CpuState,
         bus: &B,
     ) -> StepResult {
-        let operand = Operand::resolve(state, instr.mode, bus);
+        let operand = instr.operand;
         let mut next = *state;
         let mut bus = BusBuffer::new(bus);
-        let mut machine = MachineBuffer::new(&mut next, &mut bus, operand, instr.mode);
-        machine.cpu_add_pc(u16::from(InstructionLength::from(instr.mode).get()));
+        let mut machine = MachineBuffer::new(&mut next, &mut bus, operand);
+        machine
+            .cpu_mut()
+            .add_pc(u16::from(InstructionLength::from(instr.mode).get()));
 
         match self {
             Family::Read => read_op(instr, operand, &mut machine, op),
             Family::Store | Family::Rmw => write_op(instr, operand, &mut machine, op),
-            Family::Implied => implied_op(instr, &mut machine, op),
+            Family::Implied | Family::Control => implied_op(instr, &mut machine, op),
+            Family::Branch => branch_op(instr, operand, &mut machine, op),
         }
     }
 }
 
-/// Implied family: no operand and no bus access, only a change to the state.
+/// Implied and Control families: no operand to fetch; the op changes the state and may use the stack.
 fn implied_op<B: Bus>(
     instruction: Instruction,
     machine: &mut MachineBuffer<B>,
@@ -211,8 +155,28 @@ fn implied_op<B: Bus>(
 ) -> StepResult {
     op(machine);
 
-    StepResult::new(machine.cpu_state())
-        .with_cycles(instruction.cycles)
+    StepResult::builder(machine.cpu_state(), instruction.cycles)
+        .with_effects(machine.bus().effects())
+        .build()
+}
+
+/// Branch family: +1 cycle when taken, +1 more when the target is on another page.
+fn branch_op<B: Bus>(
+    instruction: Instruction,
+    operand: Operand,
+    machine: &mut MachineBuffer<B>,
+    op: Op<B>,
+) -> StepResult {
+    op(machine);
+
+    let cycles = if machine.branch_taken {
+        instruction.cycles + (1 + u8::from(operand.page_crossed()))
+    } else {
+        instruction.cycles
+    };
+
+    StepResult::builder(machine.cpu_state(), cycles)
+        .with_effects(machine.bus().effects())
         .build()
 }
 
@@ -224,15 +188,14 @@ fn write_op<B: Bus>(
     machine: &mut MachineBuffer<B>,
     op: Op<B>,
 ) -> StepResult {
-    if let Some(dummy) = operand.dummy {
-        machine.bus_dummy(dummy);
+    if let Some(dummy) = operand.dummy() {
+        machine.bus_mut().dummy(dummy);
     }
 
     op(machine);
 
-    StepResult::new(machine.cpu_state())
-        .with_effects(machine.bus_effects())
-        .with_cycles(instruction.cycles)
+    StepResult::builder(machine.cpu_state(), instruction.cycles)
+        .with_effects(machine.bus().effects())
         .build()
 }
 
@@ -244,91 +207,93 @@ fn read_op<B: Bus>(
     machine: &mut MachineBuffer<B>,
     op: Op<B>,
 ) -> StepResult {
-    if let Some(dummy) = operand.dummy.filter(|_| operand.page_crossed) {
-        machine.bus_dummy(dummy);
+    if let Some(dummy) = operand.crossed_dummy() {
+        machine.bus_mut().dummy(dummy);
     }
 
     op(machine);
 
-    let cycles = instruction.cycles.add(operand.page_crossed as u8);
+    let cycles = instruction.cycles + u8::from(operand.page_crossed());
 
-    StepResult::new(machine.cpu_state())
-        .with_effects(machine.bus_effects())
-        .with_cycles(cycles)
+    StepResult::builder(machine.cpu_state(), cycles)
+        .with_effects(machine.bus().effects())
         .build()
 }
 
 /// A + v + C. The 2A03 has no decimal mode, so D is ignored. SBC is this with `!v`.
 fn add_with_carry<B: Bus>(s: &mut MachineBuffer<B>, v: u8) {
-    let a = s.cpu_accumulator();
-    let sum = u16::from(a) + u16::from(v) + u16::from(s.cpu_flag(CpuFlag::Carry));
+    let a = s.cpu().accumulator();
+    let sum = u16::from(a) + u16::from(v) + u16::from(s.cpu().flag(CpuFlag::Carry));
     let result = sum as u8;
-    s.cpu_set_flag(CpuFlag::Carry, sum > 0xFF);
+    s.cpu_mut().set_flag(CpuFlag::Carry, sum > 0xFF);
     // Overflow: both inputs share a sign that the result does not.
-    s.cpu_set_flag(CpuFlag::Overflow, (a ^ result) & (v ^ result) & 0x80 != 0);
-    s.cpu_set_accumulator(result).cpu_set_nz(result);
+    s.cpu_mut()
+        .set_flag(CpuFlag::Overflow, (a ^ result) & (v ^ result) & 0x80 != 0);
+    s.cpu_mut().set_accumulator(result).set_nz(result);
 }
 
 /// Computes `lhs - rhs` but keeps only flags: C when `lhs >= rhs`, Z and N from the
 /// difference. Never touches V or any register.
 fn compare<B: Bus>(s: &mut MachineBuffer<B>, lhs: u8, rhs: u8) {
     let diff = lhs.wrapping_sub(rhs);
-    s.cpu_set_flag(CpuFlag::Carry, lhs >= rhs).cpu_set_nz(diff);
+    s.cpu_mut()
+        .set_flag(CpuFlag::Carry, lhs >= rhs)
+        .set_nz(diff);
 }
 
 pub fn execute<B: Bus>(instr: Instruction, state: &CpuState, bus: &B) -> StepResult {
     let (family, op): (Family, Op<B>) = match instr.opcode {
         Opcode::LDA => (Family::Read, |m| {
             let v = m.operand_read();
-            m.cpu_set_accumulator(v).cpu_set_nz(v);
+            m.cpu_mut().set_accumulator(v).set_nz(v);
         }),
         Opcode::LDX => (Family::Read, |m| {
             let v = m.operand_read();
-            m.cpu_set_register(CpuRegister::X, v).cpu_set_nz(v);
+            m.cpu_mut().set_register(CpuRegister::X, v).set_nz(v);
         }),
         Opcode::LDY => (Family::Read, |m| {
             let v = m.operand_read();
-            m.cpu_set_register(CpuRegister::Y, v).cpu_set_nz(v);
+            m.cpu_mut().set_register(CpuRegister::Y, v).set_nz(v);
         }),
         Opcode::STX => (Family::Store, |m| {
-            let v = m.cpu_register(CpuRegister::X);
+            let v = m.cpu().register(CpuRegister::X);
             m.operand_write(v);
         }),
         Opcode::STY => (Family::Store, |m| {
-            let v = m.cpu_register(CpuRegister::Y);
+            let v = m.cpu().register(CpuRegister::Y);
             m.operand_write(v);
         }),
         Opcode::STA => (Family::Store, |m| {
-            let v = m.cpu_accumulator();
+            let v = m.cpu().accumulator();
             m.operand_write(v);
         }),
         Opcode::TAX => (Family::Implied, |m| {
-            let v = m.cpu_accumulator();
-            m.cpu_set_register(CpuRegister::X, v).cpu_set_nz(v);
+            let v = m.cpu().accumulator();
+            m.cpu_mut().set_register(CpuRegister::X, v).set_nz(v);
         }),
         Opcode::TAY => (Family::Implied, |m| {
-            let v = m.cpu_accumulator();
-            m.cpu_set_register(CpuRegister::Y, v).cpu_set_nz(v);
+            let v = m.cpu().accumulator();
+            m.cpu_mut().set_register(CpuRegister::Y, v).set_nz(v);
         }),
         Opcode::TXA => (Family::Implied, |m| {
-            let v = m.cpu_register(CpuRegister::X);
-            m.cpu_set_accumulator(v).cpu_set_nz(v);
+            let v = m.cpu().register(CpuRegister::X);
+            m.cpu_mut().set_accumulator(v).set_nz(v);
         }),
         Opcode::TYA => (Family::Implied, |m| {
-            let v = m.cpu_register(CpuRegister::Y);
-            m.cpu_set_accumulator(v).cpu_set_nz(v);
+            let v = m.cpu().register(CpuRegister::Y);
+            m.cpu_mut().set_accumulator(v).set_nz(v);
         }),
         Opcode::AND => (Family::Read, |m| {
-            let result = m.cpu_accumulator() & m.operand_read();
-            m.cpu_set_accumulator(result).cpu_set_nz(result);
+            let result = m.cpu().accumulator() & m.operand_read();
+            m.cpu_mut().set_accumulator(result).set_nz(result);
         }),
         Opcode::ORA => (Family::Read, |m| {
-            let result = m.cpu_accumulator() | m.operand_read();
-            m.cpu_set_accumulator(result).cpu_set_nz(result);
+            let result = m.cpu().accumulator() | m.operand_read();
+            m.cpu_mut().set_accumulator(result).set_nz(result);
         }),
         Opcode::EOR => (Family::Read, |m| {
-            let result = m.cpu_accumulator() ^ m.operand_read();
-            m.cpu_set_accumulator(result).cpu_set_nz(result);
+            let result = m.cpu().accumulator() ^ m.operand_read();
+            m.cpu_mut().set_accumulator(result).set_nz(result);
         }),
         Opcode::ADC => (Family::Read, |m| {
             let v = m.operand_read();
@@ -340,47 +305,206 @@ pub fn execute<B: Bus>(instr: Instruction, state: &CpuState, bus: &B) -> StepRes
         }),
         Opcode::CPX => (Family::Read, |m| {
             let v = m.operand_read();
-            compare(m, m.cpu_register(CpuRegister::X), v);
+            compare(m, m.cpu().register(CpuRegister::X), v);
         }),
         Opcode::CPY => (Family::Read, |m| {
             let v = m.operand_read();
-            compare(m, m.cpu_register(CpuRegister::Y), v);
+            compare(m, m.cpu().register(CpuRegister::Y), v);
         }),
         Opcode::CMP => (Family::Read, |m| {
             let v = m.operand_read();
-            compare(m, m.cpu_accumulator(), v);
+            compare(m, m.cpu().accumulator(), v);
         }),
         Opcode::INC => (Family::Rmw, |m| {
             m.operand_rmw(|m, v| {
                 let r = v.wrapping_add(1);
-                m.cpu_set_nz(r);
+                m.cpu_mut().set_nz(r);
                 r
             });
         }),
         Opcode::DEC => (Family::Rmw, |m| {
             m.operand_rmw(|m, v| {
                 let r = v.wrapping_sub(1);
-                m.cpu_set_nz(r);
+                m.cpu_mut().set_nz(r);
                 r
             });
         }),
         Opcode::INX => (Family::Implied, |m| {
-            let r = m.cpu_register(CpuRegister::X).wrapping_add(1);
-            m.cpu_set_register(CpuRegister::X, r).cpu_set_nz(r);
+            let r = m.cpu().register(CpuRegister::X).wrapping_add(1);
+            m.cpu_mut().set_register(CpuRegister::X, r).set_nz(r);
         }),
         Opcode::DEX => (Family::Implied, |m| {
-            let r = m.cpu_register(CpuRegister::X).wrapping_sub(1);
-            m.cpu_set_register(CpuRegister::X, r).cpu_set_nz(r);
+            let r = m.cpu().register(CpuRegister::X).wrapping_sub(1);
+            m.cpu_mut().set_register(CpuRegister::X, r).set_nz(r);
         }),
         Opcode::INY => (Family::Implied, |m| {
-            let r = m.cpu_register(CpuRegister::Y).wrapping_add(1);
-            m.cpu_set_register(CpuRegister::Y, r).cpu_set_nz(r);
+            let r = m.cpu().register(CpuRegister::Y).wrapping_add(1);
+            m.cpu_mut().set_register(CpuRegister::Y, r).set_nz(r);
         }),
         Opcode::DEY => (Family::Implied, |m| {
-            let r = m.cpu_register(CpuRegister::Y).wrapping_sub(1);
-            m.cpu_set_register(CpuRegister::Y, r).cpu_set_nz(r);
+            let r = m.cpu().register(CpuRegister::Y).wrapping_sub(1);
+            m.cpu_mut().set_register(CpuRegister::Y, r).set_nz(r);
         }),
-        other => todo!("executor for {other:?}"),
+        Opcode::ASL => (Family::Rmw, |m| {
+            m.operand_rmw(|m, v| {
+                let r = v << 1;
+                m.cpu_mut()
+                    .set_flag(CpuFlag::Carry, v & 0x80 != 0)
+                    .set_nz(r);
+                r
+            });
+        }),
+        Opcode::LSR => (Family::Rmw, |m| {
+            m.operand_rmw(|m, v| {
+                let r = v >> 1;
+                m.cpu_mut().set_flag(CpuFlag::Carry, v & 1 != 0).set_nz(r);
+                r
+            });
+        }),
+        Opcode::ROL => (Family::Rmw, |m| {
+            m.operand_rmw(|m, v| {
+                let r = v << 1 | u8::from(m.cpu().flag(CpuFlag::Carry));
+                m.cpu_mut()
+                    .set_flag(CpuFlag::Carry, v & 0x80 != 0)
+                    .set_nz(r);
+                r
+            });
+        }),
+        Opcode::ROR => (Family::Rmw, |m| {
+            m.operand_rmw(|m, v| {
+                let r = v >> 1 | u8::from(m.cpu().flag(CpuFlag::Carry)) << 7;
+                m.cpu_mut().set_flag(CpuFlag::Carry, v & 1 != 0).set_nz(r);
+                r
+            });
+        }),
+        Opcode::BIT => (Family::Read, |m| {
+            let v = m.operand_read();
+            let zero = m.cpu().accumulator() & v == 0;
+            m.cpu_mut()
+                .set_flag(CpuFlag::Zero, zero)
+                .set_flag(CpuFlag::Overflow, v & 0x40 != 0)
+                .set_flag(CpuFlag::Negative, v & 0x80 != 0);
+        }),
+        Opcode::NOP if instr.mode == AddressingMode::Implicit => (Family::Implied, |_| {}),
+        // Unofficial NOPs still read their operand.
+        Opcode::NOP => (Family::Read, |m| {
+            m.operand_read();
+        }),
+        Opcode::CLC => (Family::Implied, |m| {
+            m.cpu_mut().set_flag(CpuFlag::Carry, false);
+        }),
+        Opcode::SEC => (Family::Implied, |m| {
+            m.cpu_mut().set_flag(CpuFlag::Carry, true);
+        }),
+        Opcode::CLI => (Family::Implied, |m| {
+            m.cpu_mut().set_flag(CpuFlag::InterruptDisable, false);
+        }),
+        Opcode::SEI => (Family::Implied, |m| {
+            m.cpu_mut().set_flag(CpuFlag::InterruptDisable, true);
+        }),
+        Opcode::CLD => (Family::Implied, |m| {
+            m.cpu_mut().set_flag(CpuFlag::Decimal, false);
+        }),
+        Opcode::SED => (Family::Implied, |m| {
+            m.cpu_mut().set_flag(CpuFlag::Decimal, true);
+        }),
+        Opcode::CLV => (Family::Implied, |m| {
+            m.cpu_mut().set_flag(CpuFlag::Overflow, false);
+        }),
+        Opcode::TSX => (Family::Implied, |m| {
+            let sp = m.cpu().sp();
+            m.cpu_mut().set_register(CpuRegister::X, sp).set_nz(sp);
+        }),
+        Opcode::TXS => (Family::Implied, |m| {
+            let x = m.cpu().register(CpuRegister::X);
+            m.cpu_mut().set_sp(x);
+        }),
+        Opcode::PHA => (Family::Implied, |m| {
+            let a = m.cpu().accumulator();
+            m.stack_push(a);
+        }),
+        Opcode::PHP => (Family::Implied, |m| {
+            let flags = m.cpu().flags_for_push(true);
+            m.stack_push(flags);
+        }),
+        Opcode::PLA => (Family::Implied, |m| {
+            let v = m.stack_pull();
+            m.cpu_mut().set_accumulator(v).set_nz(v);
+        }),
+        Opcode::PLP => (Family::Implied, |m| {
+            let v = m.stack_pull();
+            m.cpu_mut().restore_flags(v);
+        }),
+        Opcode::BCC => (Family::Branch, |m| {
+            let c = m.cpu().flag(CpuFlag::Carry);
+            m.branch_if(!c);
+        }),
+        Opcode::BCS => (Family::Branch, |m| {
+            let c = m.cpu().flag(CpuFlag::Carry);
+            m.branch_if(c);
+        }),
+        Opcode::BNE => (Family::Branch, |m| {
+            let z = m.cpu().flag(CpuFlag::Zero);
+            m.branch_if(!z);
+        }),
+        Opcode::BEQ => (Family::Branch, |m| {
+            let z = m.cpu().flag(CpuFlag::Zero);
+            m.branch_if(z);
+        }),
+        Opcode::BPL => (Family::Branch, |m| {
+            let n = m.cpu().flag(CpuFlag::Negative);
+            m.branch_if(!n);
+        }),
+        Opcode::BMI => (Family::Branch, |m| {
+            let n = m.cpu().flag(CpuFlag::Negative);
+            m.branch_if(n);
+        }),
+        Opcode::BVC => (Family::Branch, |m| {
+            let v = m.cpu().flag(CpuFlag::Overflow);
+            m.branch_if(!v);
+        }),
+        Opcode::BVS => (Family::Branch, |m| {
+            let v = m.cpu().flag(CpuFlag::Overflow);
+            m.branch_if(v);
+        }),
+        Opcode::JMP => (Family::Control, |m| {
+            let target = m.operand_addr();
+            m.cpu_mut().set_pc(target);
+        }),
+        Opcode::JSR => (Family::Control, |m| {
+            // Pushes the address of the last byte of the JSR; RTS adds one.
+            let [lo, hi] = m.cpu().pc().wrapping_sub(1).to_le_bytes();
+            m.stack_push(hi);
+            m.stack_push(lo);
+            let target = m.operand_addr();
+            m.cpu_mut().set_pc(target);
+        }),
+        Opcode::RTS => (Family::Implied, |m| {
+            let lo = m.stack_pull();
+            let hi = m.stack_pull();
+            m.cpu_mut()
+                .set_pc(u16::from_le_bytes([lo, hi]).wrapping_add(1));
+        }),
+        Opcode::RTI => (Family::Implied, |m| {
+            let flags = m.stack_pull();
+            let lo = m.stack_pull();
+            let hi = m.stack_pull();
+            m.cpu_mut()
+                .restore_flags(flags)
+                .set_pc(u16::from_le_bytes([lo, hi]));
+        }),
+        Opcode::BRK => (Family::Implied, |m| {
+            // BRK has a padding byte, so the pushed return address skips it.
+            let [lo, hi] = m.cpu().pc().wrapping_add(1).to_le_bytes();
+            let flags = m.cpu().flags_for_push(true);
+            m.stack_push(hi);
+            m.stack_push(lo);
+            m.stack_push(flags);
+            let vector = u16::from_le_bytes([m.bus().peek(0xFFFE), m.bus().peek(0xFFFF)]);
+            m.cpu_mut()
+                .set_flag(CpuFlag::InterruptDisable, true)
+                .set_pc(vector);
+        }),
     };
     family.run(op, instr, state, bus)
 }
@@ -397,11 +521,11 @@ mod tests {
             |m| {
                 m.operand_rmw(|m, v| {
                     let r = v.wrapping_add(1);
-                    m.cpu_set_nz(r);
+                    m.cpu_mut().set_nz(r);
                     r
                 })
             },
-            Instruction::try_from(RawOpcode::from(opcode)).unwrap(),
+            RawOpcode::from(opcode).to_instruction(state, bus).unwrap(),
             state,
             bus,
         )
@@ -429,7 +553,7 @@ mod tests {
                 }
             ]
         );
-        assert!(result.state().flags.get_flag(CpuFlag::Zero));
+        assert!(result.state().flags.flag(CpuFlag::Zero));
         assert_eq!(result.state().pc, 0x203);
         assert_eq!(result.cycles().get(), 6);
     }
@@ -443,8 +567,21 @@ mod tests {
 
         let result = rmw(0x1E, &state, &bus);
 
-        assert_eq!(effects(&result).len(), 4);
-        assert_eq!(effects(&result)[0], Effect::Read { addr: 0x3000 });
+        assert_eq!(
+            effects(&result),
+            vec![
+                Effect::Read { addr: 0x3000 },
+                Effect::Read { addr: 0x3100 },
+                Effect::Write {
+                    addr: 0x3100,
+                    value: 0x00
+                },
+                Effect::Write {
+                    addr: 0x3100,
+                    value: 0x01
+                }
+            ]
+        );
         assert_eq!(result.cycles().get(), 7);
     }
 
@@ -497,7 +634,9 @@ mod tests {
     fn run(bytes: &[u8], state: &CpuState, bus: &mut MockBus) -> StepResult {
         bus.load(state.pc, bytes);
         execute(
-            Instruction::try_from(RawOpcode::from(bytes[0])).unwrap(),
+            RawOpcode::from(bytes[0])
+                .to_instruction(state, bus)
+                .unwrap(),
             state,
             bus,
         )
@@ -510,10 +649,10 @@ mod tests {
     fn store(opcode: u8, state: &CpuState, bus: &MockBus) -> StepResult {
         Family::Store.run(
             |m| {
-                let a = m.cpu_accumulator();
+                let a = m.cpu().accumulator();
                 m.operand_write(a);
             },
-            Instruction::try_from(RawOpcode::from(opcode)).unwrap(),
+            RawOpcode::from(opcode).to_instruction(state, bus).unwrap(),
             state,
             bus,
         )
@@ -585,14 +724,14 @@ mod tests {
             &state,
             &[0xFF],
         );
-        assert_eq!(op.addr, Some(0x0000));
-        assert!(!op.page_crossed);
+        assert_eq!(op.addr(), 0x0000);
+        assert!(!op.page_crossed());
     }
 
     #[test]
     fn resolves_absolute_little_endian() {
         let op = resolved(AddressingMode::Absolute, &state_at(0x200), &[0x34, 0x12]);
-        assert_eq!(op.addr, Some(0x1234));
+        assert_eq!(op.addr(), 0x1234);
     }
 
     #[test]
@@ -604,8 +743,8 @@ mod tests {
         };
         let mode = AddressingMode::AbsoluteIndexed(CpuRegister::X);
         let op = resolved(mode, &state, &[0xF0, 0x12]);
-        assert_eq!(op.addr, Some(0x12F5));
-        assert!(!op.page_crossed);
+        assert_eq!(op.addr(), 0x12F5);
+        assert!(!op.page_crossed());
     }
 
     #[test]
@@ -617,9 +756,9 @@ mod tests {
         };
         let mode = AddressingMode::AbsoluteIndexed(CpuRegister::X);
         let op = resolved(mode, &state, &[0xF0, 0x12]);
-        assert_eq!(op.addr, Some(0x1310));
-        assert!(op.page_crossed);
-        assert_eq!(op.dummy, Some(0x1210));
+        assert_eq!(op.addr(), 0x1310);
+        assert!(op.page_crossed());
+        assert_eq!(op.dummy(), Some(0x1210));
     }
 
     #[test]
@@ -634,8 +773,8 @@ mod tests {
         bus.load(0x00FF, &[0x34]);
         bus.load(0x0000, &[0x12]);
         assert_eq!(
-            Operand::resolve(&state, AddressingMode::IndirectX, &bus).addr,
-            Some(0x1234)
+            Operand::resolve(&state, AddressingMode::IndirectX, &bus).addr(),
+            0x1234
         );
     }
 
@@ -650,9 +789,9 @@ mod tests {
         bus.load(0x201, &[0x10]);
         bus.load(0x0010, &[0xF0, 0x12]);
         let op = Operand::resolve(&state, AddressingMode::IndirectY, &bus);
-        assert_eq!(op.addr, Some(0x1310));
-        assert!(op.page_crossed);
-        assert_eq!(op.dummy, Some(0x1210));
+        assert_eq!(op.addr(), 0x1310);
+        assert!(op.page_crossed());
+        assert_eq!(op.dummy(), Some(0x1210));
     }
 
     #[test]
@@ -663,7 +802,7 @@ mod tests {
         bus.load(0x1200, &[0x56]);
         bus.load(0x1300, &[0x99]);
         let op = Operand::resolve(&state_at(0x200), AddressingMode::Indirect, &bus);
-        assert_eq!(op.addr, Some(0x5634));
+        assert_eq!(op.addr(), 0x5634);
     }
 
     #[test]
@@ -676,8 +815,8 @@ mod tests {
         ];
         for (pc, offset, target, cross) in cases {
             let op = resolved(AddressingMode::Relative, &state_at(pc), &[offset]);
-            assert_eq!(op.addr, Some(target), "pc {pc:#X} offset {offset:#X}");
-            assert_eq!(op.page_crossed, cross, "pc {pc:#X} offset {offset:#X}");
+            assert_eq!(op.addr(), target, "pc {pc:#X} offset {offset:#X}");
+            assert_eq!(op.page_crossed(), cross, "pc {pc:#X} offset {offset:#X}");
         }
     }
 
@@ -687,8 +826,8 @@ mod tests {
         let result = run(&[0xA9, 0x80], &state_at(0x200), &mut bus);
         let state = result.state();
         assert_eq!(state.accumulator, 0x80);
-        assert!(state.flags.get_flag(CpuFlag::Negative));
-        assert!(!state.flags.get_flag(CpuFlag::Zero));
+        assert!(state.flags.flag(CpuFlag::Negative));
+        assert!(!state.flags.flag(CpuFlag::Zero));
         assert_eq!(state.pc, 0x202);
         assert_eq!(result.cycles().get(), 2);
         assert!(effects(&result).is_empty());
@@ -720,12 +859,9 @@ mod tests {
                 let after = result.state();
 
                 assert_eq!(destination(after), value, "opcode {opcode:#04X}");
-                assert_eq!(after.flags.get_flag(CpuFlag::Zero), zero);
-                assert_eq!(after.flags.get_flag(CpuFlag::Negative), negative);
-                assert!(
-                    after.flags.get_flag(CpuFlag::Carry),
-                    "transfers leave C alone"
-                );
+                assert_eq!(after.flags.flag(CpuFlag::Zero), zero);
+                assert_eq!(after.flags.flag(CpuFlag::Negative), negative);
+                assert!(after.flags.flag(CpuFlag::Carry), "transfers leave C alone");
                 assert_eq!(after.pc, 0x201);
                 assert_eq!(result.cycles().get(), 2);
                 assert!(effects(&result).is_empty());
@@ -754,17 +890,17 @@ mod tests {
             let after = step.state();
 
             assert_eq!(after.accumulator, result, "opcode {opcode:#04X}");
-            assert_eq!(after.flags.get_flag(CpuFlag::Zero), zero);
-            assert_eq!(after.flags.get_flag(CpuFlag::Negative), negative);
-            assert!(after.flags.get_flag(CpuFlag::Carry));
-            assert!(after.flags.get_flag(CpuFlag::Overflow));
+            assert_eq!(after.flags.flag(CpuFlag::Zero), zero);
+            assert_eq!(after.flags.flag(CpuFlag::Negative), negative);
+            assert!(after.flags.flag(CpuFlag::Carry));
+            assert!(after.flags.flag(CpuFlag::Overflow));
             assert_eq!(after.pc, 0x202);
             assert_eq!(step.cycles().get(), 2);
         }
     }
 
     fn flag(r: &StepResult, f: CpuFlag) -> bool {
-        r.state().flags.get_flag(f)
+        r.state().flags.flag(f)
     }
 
     #[test]
@@ -884,8 +1020,8 @@ mod tests {
         before.flags.set_flag(CpuFlag::Negative, true);
         let result = run(&[0xA9, 0x00], &before, &mut bus);
         assert_eq!(result.state().accumulator, 0);
-        assert!(result.state().flags.get_flag(CpuFlag::Zero));
-        assert!(!result.state().flags.get_flag(CpuFlag::Negative));
+        assert!(result.state().flags.flag(CpuFlag::Zero));
+        assert!(!result.state().flags.flag(CpuFlag::Negative));
     }
 
     #[test]
@@ -970,5 +1106,365 @@ mod tests {
         );
         assert_eq!(run(&[0xBE, 0x00, 0x30], &before, &mut bus).state().x, 0x22);
         assert_eq!(run(&[0xAC, 0x00, 0x30], &before, &mut bus).state().y, 0x33);
+    }
+
+    #[test]
+    fn shifts_and_rotates_move_the_edge_bit_through_carry() {
+        // (opcode, A, carry in, result, carry out)
+        let cases = [
+            (0x0A, 0x81, false, 0x02, true),  // ASL
+            (0x4A, 0x81, false, 0x40, true),  // LSR
+            (0x2A, 0x81, true, 0x03, true),   // ROL
+            (0x6A, 0x01, true, 0x80, true),   // ROR
+            (0x6A, 0x02, false, 0x01, false), // ROR
+        ];
+        for (opcode, a, carry, result, carry_out) in cases {
+            let mut before = state_at(0x200);
+            before.accumulator = a;
+            before.flags.set_flag(CpuFlag::Carry, carry);
+            let step = run(&[opcode], &before, &mut MockBus::new());
+            assert_eq!(step.state().accumulator, result, "opcode {opcode:#04X}");
+            assert_eq!(
+                flag(&step, CpuFlag::Carry),
+                carry_out,
+                "opcode {opcode:#04X}"
+            );
+            assert_eq!(flag(&step, CpuFlag::Negative), result & 0x80 != 0);
+        }
+    }
+
+    #[test]
+    fn bit_copies_bits_6_and_7_and_tests_a_and_operand() {
+        let mut bus = MockBus::new();
+        bus.load(0x0010, &[0xC0]);
+        let mut before = state_at(0x200);
+        before.accumulator = 0x3F;
+        let step = run(&[0x24, 0x10], &before, &mut bus);
+        assert!(flag(&step, CpuFlag::Zero));
+        assert!(flag(&step, CpuFlag::Overflow));
+        assert!(flag(&step, CpuFlag::Negative));
+        assert_eq!(step.state().accumulator, 0x3F);
+    }
+
+    #[test]
+    fn flag_instructions_set_and_clear_one_flag() {
+        for (opcode, f, value) in [
+            (0x18, CpuFlag::Carry, false),
+            (0x38, CpuFlag::Carry, true),
+            (0x58, CpuFlag::InterruptDisable, false),
+            (0x78, CpuFlag::InterruptDisable, true),
+            (0xD8, CpuFlag::Decimal, false),
+            (0xF8, CpuFlag::Decimal, true),
+            (0xB8, CpuFlag::Overflow, false),
+        ] {
+            let mut before = state_at(0x200);
+            before.flags.set_flag(f, !value);
+            let step = run(&[opcode], &before, &mut MockBus::new());
+            assert_eq!(flag(&step, f), value, "opcode {opcode:#04X}");
+            assert_eq!(step.cycles().get(), 2);
+        }
+    }
+
+    #[test]
+    fn nops_take_their_cycles_and_unofficial_ones_read_the_operand() {
+        let official = run(&[0xEA], &state_at(0x200), &mut MockBus::new());
+        assert_eq!(official.cycles().get(), 2);
+        assert!(effects(&official).is_empty());
+
+        let unofficial = run(&[0x04, 0x10], &state_at(0x200), &mut MockBus::new());
+        assert_eq!(unofficial.cycles().get(), 3);
+        assert_eq!(effects(&unofficial), [Effect::Read { addr: 0x0010 }]);
+    }
+
+    #[test]
+    fn tsx_sets_nz_but_txs_leaves_flags_alone() {
+        let mut before = state_at(0x200);
+        before.sp = 0x80;
+        let tsx = run(&[0xBA], &before, &mut MockBus::new());
+        assert_eq!(tsx.state().x, 0x80);
+        assert!(flag(&tsx, CpuFlag::Negative));
+
+        let mut before = state_at(0x200);
+        before.x = 0x00;
+        before.sp = 0xFD;
+        let txs = run(&[0x9A], &before, &mut MockBus::new());
+        assert_eq!(txs.state().sp, 0x00);
+        assert!(!flag(&txs, CpuFlag::Zero));
+    }
+
+    #[test]
+    fn pha_pla_round_trip_through_the_stack() {
+        let mut bus = MockBus::new();
+        let mut before = state_at(0x200);
+        before.sp = 0xFD;
+        before.accumulator = 0x80;
+
+        let push = run(&[0x48], &before, &mut bus);
+        assert_eq!(
+            effects(&push),
+            [Effect::Write {
+                addr: 0x01FD,
+                value: 0x80
+            }]
+        );
+        assert_eq!(push.state().sp, 0xFC);
+        assert_eq!(push.cycles().get(), 3);
+
+        bus.load(0x01FD, &[0x80]);
+        let mut after = *push.state();
+        after.accumulator = 0;
+        after.pc = 0x201;
+        let pull = run(&[0x68], &after, &mut bus);
+        assert_eq!(pull.state().accumulator, 0x80);
+        assert_eq!(pull.state().sp, 0xFD);
+        assert!(flag(&pull, CpuFlag::Negative));
+        assert_eq!(pull.cycles().get(), 4);
+    }
+
+    #[test]
+    fn php_pushes_b_and_bit_5_and_plp_ignores_them() {
+        let mut bus = MockBus::new();
+        let mut before = state_at(0x200);
+        before.sp = 0xFD;
+        before.flags.set_flag(CpuFlag::Carry, true);
+        let php = run(&[0x08], &before, &mut bus);
+        assert_eq!(
+            effects(&php),
+            [Effect::Write {
+                addr: 0x01FD,
+                value: 0b0011_0101
+            }]
+        );
+
+        bus.load(0x01FD, &[0xFF]);
+        let mut after = state_at(0x201);
+        after.sp = 0xFC;
+        let plp = run(&[0x28], &after, &mut bus);
+        assert!(flag(&plp, CpuFlag::Carry));
+        assert!(flag(&plp, CpuFlag::Negative));
+        assert_eq!(u8::from(plp.state().flags), 0b1100_1111);
+    }
+
+    #[test]
+    fn branches_cost_two_three_or_four_cycles() {
+        // (pc, offset, carry set, target, cycles)
+        let cases = [
+            (0x2000, 0x10, false, 0x2002, 2), // BCS not taken
+            (0x2000, 0x10, true, 0x2012, 3),  // taken
+            (0x20FD, 0x10, true, 0x210F, 4),  // taken across a page
+        ];
+        for (pc, offset, carry, target, cycles) in cases {
+            let mut before = state_at(pc);
+            before.flags.set_flag(CpuFlag::Carry, carry);
+            let step = run(&[0xB0, offset], &before, &mut MockBus::new());
+            assert_eq!(step.state().pc, target, "pc {pc:#X}");
+            assert_eq!(step.cycles().get(), cycles, "pc {pc:#X}");
+        }
+    }
+
+    #[test]
+    fn branch_conditions_match_their_flags() {
+        // (opcode, flag, value that takes the branch)
+        for (opcode, f, taken_when) in [
+            (0x90, CpuFlag::Carry, false),
+            (0xB0, CpuFlag::Carry, true),
+            (0xD0, CpuFlag::Zero, false),
+            (0xF0, CpuFlag::Zero, true),
+            (0x10, CpuFlag::Negative, false),
+            (0x30, CpuFlag::Negative, true),
+            (0x50, CpuFlag::Overflow, false),
+            (0x70, CpuFlag::Overflow, true),
+        ] {
+            for value in [false, true] {
+                let mut before = state_at(0x200);
+                before.flags.set_flag(f, value);
+                let step = run(&[opcode, 0x10], &before, &mut MockBus::new());
+                let taken = step.state().pc == 0x212;
+                assert_eq!(taken, value == taken_when, "opcode {opcode:#04X}");
+            }
+        }
+    }
+
+    #[test]
+    fn jmp_absolute_and_indirect_set_pc() {
+        let jmp = run(&[0x4C, 0x34, 0x12], &state_at(0x200), &mut MockBus::new());
+        assert_eq!(jmp.state().pc, 0x1234);
+        assert_eq!(jmp.cycles().get(), 3);
+
+        let mut bus = MockBus::new();
+        bus.load(0x3000, &[0x78, 0x56]);
+        let jmp = run(&[0x6C, 0x00, 0x30], &state_at(0x200), &mut bus);
+        assert_eq!(jmp.state().pc, 0x5678);
+        assert_eq!(jmp.cycles().get(), 5);
+    }
+
+    #[test]
+    fn jsr_then_rts_returns_to_the_next_instruction() {
+        let mut bus = MockBus::new();
+        let mut before = state_at(0x200);
+        before.sp = 0xFD;
+
+        let jsr = run(&[0x20, 0x00, 0x30], &before, &mut bus);
+        assert_eq!(jsr.state().pc, 0x3000);
+        assert_eq!(jsr.state().sp, 0xFB);
+        assert_eq!(
+            effects(&jsr),
+            [
+                Effect::Write {
+                    addr: 0x01FD,
+                    value: 0x02
+                },
+                Effect::Write {
+                    addr: 0x01FC,
+                    value: 0x02
+                }
+            ]
+        );
+        assert_eq!(jsr.cycles().get(), 6);
+
+        bus.load(0x01FC, &[0x02, 0x02]);
+        let rts = run(&[0x60], jsr.state(), &mut bus);
+        assert_eq!(rts.state().pc, 0x203);
+        assert_eq!(rts.state().sp, 0xFD);
+        assert_eq!(rts.cycles().get(), 6);
+    }
+
+    #[test]
+    fn brk_pushes_pc_and_flags_then_jumps_through_the_irq_vector() {
+        let mut bus = MockBus::new();
+        bus.load(0xFFFE, &[0x00, 0x80]);
+        let mut before = state_at(0x200);
+        before.sp = 0xFD;
+
+        let step = run(&[0x00], &before, &mut bus);
+
+        assert_eq!(step.state().pc, 0x8000);
+        assert_eq!(step.state().sp, 0xFA);
+        assert!(flag(&step, CpuFlag::InterruptDisable));
+        assert_eq!(
+            effects(&step),
+            [
+                Effect::Write {
+                    addr: 0x01FD,
+                    value: 0x02
+                },
+                Effect::Write {
+                    addr: 0x01FC,
+                    value: 0x02
+                },
+                Effect::Write {
+                    addr: 0x01FB,
+                    value: 0b0011_0100
+                }
+            ]
+        );
+        assert_eq!(step.cycles().get(), 7);
+    }
+
+    #[test]
+    fn rti_restores_flags_then_pc_without_adding_one() {
+        let mut bus = MockBus::new();
+        bus.load(0x01FB, &[0b1000_0001, 0x34, 0x12]);
+        let mut before = state_at(0x8000);
+        before.sp = 0xFA;
+
+        let step = run(&[0x40], &before, &mut bus);
+
+        assert_eq!(step.state().pc, 0x1234);
+        assert_eq!(step.state().sp, 0xFD);
+        assert!(flag(&step, CpuFlag::Carry));
+        assert!(flag(&step, CpuFlag::Negative));
+        assert_eq!(step.cycles().get(), 6);
+    }
+
+    #[test]
+    fn indexed_stores_always_do_the_dummy_read_and_never_add_a_cycle() {
+        // (opcode, program bytes, base cycles)
+        let cases: [(u8, &[u8], u8); 2] = [
+            (0x91, &[0x91, 0x10], 6),       // STA (zp),Y
+            (0x99, &[0x99, 0xF0, 0x12], 5), // STA abs,Y
+        ];
+        for (opcode, program, cycles) in cases {
+            let mut bus = MockBus::new();
+            bus.load(0x0010, &[0xF0, 0x12]);
+            let state = CpuState {
+                pc: 0x200,
+                y: 0x20,
+                accumulator: 0x07,
+                ..Default::default()
+            };
+
+            let result = run(program, &state, &mut bus);
+
+            assert_eq!(
+                effects(&result),
+                vec![
+                    Effect::Read { addr: 0x1210 },
+                    Effect::Write {
+                        addr: 0x1310,
+                        value: 0x07
+                    }
+                ],
+                "opcode {opcode:#X}"
+            );
+            assert_eq!(result.cycles().get(), cycles, "opcode {opcode:#X}");
+        }
+    }
+
+    #[test]
+    fn unofficial_nop_absolute_x_adds_a_cycle_on_page_cross() {
+        let mut bus = MockBus::new();
+        for (x, cycles) in [(0x00, 4), (0x20, 5)] {
+            let state = CpuState {
+                pc: 0x200,
+                x,
+                ..Default::default()
+            };
+            let result = run(&[0x1C, 0xF0, 0x12], &state, &mut bus);
+            assert_eq!(result.cycles().get(), cycles);
+        }
+    }
+
+    #[test]
+    fn the_stack_wraps_within_page_one() {
+        let mut bus = MockBus::new();
+        let push = CpuState {
+            pc: 0x200,
+            sp: 0x00,
+            accumulator: 0x42,
+            ..Default::default()
+        };
+        let pushed = run(&[0x48], &push, &mut bus); // PHA
+        assert_eq!(
+            effects(&pushed),
+            vec![Effect::Write {
+                addr: 0x0100,
+                value: 0x42
+            }]
+        );
+        assert_eq!(pushed.state().sp, 0xFF);
+
+        bus.load(0x0100, &[0x99]);
+        let pull = CpuState {
+            pc: 0x200,
+            sp: 0xFF,
+            ..Default::default()
+        };
+        let pulled = run(&[0x68], &pull, &mut bus); // PLA
+        assert_eq!(effects(&pulled), vec![Effect::Read { addr: 0x0100 }]);
+        assert_eq!(pulled.state().accumulator, 0x99);
+        assert_eq!(pulled.state().sp, 0x00);
+    }
+
+    #[test]
+    fn jmp_indirect_through_a_page_end_wraps_the_high_byte_within_the_page() {
+        let mut bus = MockBus::new();
+        bus.load(0x12FF, &[0x34]);
+        bus.load(0x1200, &[0x56]);
+        bus.load(0x1300, &[0x99]);
+
+        let result = run(&[0x6C, 0xFF, 0x12], &state_at(0x200), &mut bus);
+
+        assert_eq!(result.state().pc, 0x5634);
     }
 }

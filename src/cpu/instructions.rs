@@ -1,93 +1,10 @@
 use crate::{
     bus::Bus,
-    cpu::{AddressingMode, CpuRegister, CpuState, Cycles, RawOpcode, StepResult},
+    cpu::{
+        AddressingMode, CpuRegister, CpuState, Cycles, InstructionLength, RawOpcode,
+        operand::Operand,
+    },
 };
-
-#[derive(Debug, Clone, Copy)]
-pub struct Operand {
-    pub addr: Option<u16>,
-    pub page_crossed: bool,
-    pub dummy: Option<u16>,
-}
-
-fn crossed(a: u16, b: u16) -> bool {
-    a & 0xFF00 != b & 0xFF00
-}
-
-impl Operand {
-    pub fn at(addr: u16) -> Self {
-        Self {
-            addr: Some(addr),
-            page_crossed: false,
-            dummy: None,
-        }
-    }
-
-    /// `dummy` is the address the CPU reads before it fixes up the high byte.
-    pub fn indexed(base: u16, index: u8) -> Self {
-        let addr = base.wrapping_add(u16::from(index));
-        Self {
-            addr: Some(addr),
-            page_crossed: crossed(base, addr),
-            dummy: Some((base & 0xFF00) | (addr & 0x00FF)),
-        }
-    }
-
-    /// Little-endian pointer in page 0; the high byte wraps within page 0.
-    fn peek_zero_page16<B: Bus>(bus: &B, ptr: u8) -> u16 {
-        u16::from_le_bytes([
-            bus.peek(u16::from(ptr)),
-            bus.peek(u16::from(ptr.wrapping_add(1))),
-        ])
-    }
-
-    /// Turns an addressing mode into the address it targets. Pure: only `peek`s.
-    pub fn resolve<B: Bus>(state: &CpuState, mode: AddressingMode, bus: &B) -> Self {
-        let arg = state.pc.wrapping_add(1);
-        let register = |r: CpuRegister| match r {
-            CpuRegister::X => state.x,
-            CpuRegister::Y => state.y,
-        };
-
-        match mode {
-            AddressingMode::Implicit | AddressingMode::Accumulator => Self {
-                addr: None,
-                page_crossed: false,
-                dummy: None,
-            },
-            AddressingMode::Immediate => Self::at(arg),
-            AddressingMode::ZeroPage => Self::at(u16::from(bus.peek(arg))),
-            AddressingMode::ZeroPageIndexed(r) => {
-                Self::at(u16::from(bus.peek(arg).wrapping_add(register(r))))
-            }
-            AddressingMode::Absolute => Self::at(bus.peek16(arg)),
-            AddressingMode::AbsoluteIndexed(r) => Self::indexed(bus.peek16(arg), register(r)),
-            AddressingMode::IndirectX => {
-                let ptr = bus.peek(arg).wrapping_add(state.x);
-                Self::at(Self::peek_zero_page16(bus, ptr))
-            }
-            AddressingMode::IndirectY => {
-                let base = Self::peek_zero_page16(bus, bus.peek(arg));
-                Self::indexed(base, state.y)
-            }
-            AddressingMode::Indirect => {
-                // JMP ($xxFF) bug: the high byte comes from the start of the same page.
-                let ptr = bus.peek16(arg);
-                let hi = (ptr & 0xFF00) | (ptr.wrapping_add(1) & 0x00FF);
-                Self::at(u16::from_le_bytes([bus.peek(ptr), bus.peek(hi)]))
-            }
-            AddressingMode::Relative => {
-                let next = state.pc.wrapping_add(2);
-                let target = next.wrapping_add(bus.peek(arg) as i8 as u16);
-                Self {
-                    addr: Some(target),
-                    page_crossed: crossed(next, target),
-                    dummy: None,
-                }
-            }
-        }
-    }
-}
 
 #[derive(Debug)]
 pub enum DecodeError {
@@ -101,28 +18,33 @@ pub struct Instruction {
     pub(super) mode: AddressingMode,
     /// Base cycles, before the page-cross and branch penalties.
     pub(super) cycles: Cycles,
+    /// The operand bytes as encoded after the opcode (little-endian, 0 if none).
+    pub(super) arg: u16,
+    /// The addressing mode resolved against the CPU state and bus at decode time.
+    pub(super) operand: Operand,
 }
 
-/// Prints assembly syntax, e.g. `ADC #$nn`. Operand bytes aren't part of an
-/// `Instruction`, so they show as `nn` placeholders.
+/// Prints assembly syntax with the real operand bytes, e.g. `LDA $0101,X`. A branch prints
+/// its resolved target.
 impl std::fmt::Debug for Instruction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use AddressingMode::*;
         use CpuRegister::{X, Y};
-        let op = self.opcode;
+        let (op, a) = (self.opcode, self.arg);
         match self.mode {
             Implicit => write!(f, "{op:?}"),
             Accumulator => write!(f, "{op:?} A"),
-            Immediate => write!(f, "{op:?} #$nn"),
-            ZeroPage | Relative => write!(f, "{op:?} $nn"),
-            ZeroPageIndexed(X) => write!(f, "{op:?} $nn,X"),
-            ZeroPageIndexed(Y) => write!(f, "{op:?} $nn,Y"),
-            Absolute => write!(f, "{op:?} $nnnn"),
-            AbsoluteIndexed(X) => write!(f, "{op:?} $nnnn,X"),
-            AbsoluteIndexed(Y) => write!(f, "{op:?} $nnnn,Y"),
-            Indirect => write!(f, "{op:?} ($nnnn)"),
-            IndirectX => write!(f, "{op:?} ($nn,X)"),
-            IndirectY => write!(f, "{op:?} ($nn),Y"),
+            Immediate => write!(f, "{op:?} #${a:02X}"),
+            ZeroPage => write!(f, "{op:?} ${a:02X}"),
+            Relative => write!(f, "{op:?} ${:04X}", self.operand.addr()),
+            ZeroPageIndexed(X) => write!(f, "{op:?} ${a:02X},X"),
+            ZeroPageIndexed(Y) => write!(f, "{op:?} ${a:02X},Y"),
+            Absolute => write!(f, "{op:?} ${a:04X}"),
+            AbsoluteIndexed(X) => write!(f, "{op:?} ${a:04X},X"),
+            AbsoluteIndexed(Y) => write!(f, "{op:?} ${a:04X},Y"),
+            Indirect => write!(f, "{op:?} (${a:04X})"),
+            IndirectX => write!(f, "{op:?} (${a:02X},X)"),
+            IndirectY => write!(f, "{op:?} (${a:02X}),Y"),
         }
     }
 }
@@ -352,29 +274,42 @@ impl TryFrom<RawOpcode> for Cycles {
     }
 }
 
-impl TryFrom<RawOpcode> for Instruction {
-    type Error = DecodeError;
-
-    fn try_from(raw: RawOpcode) -> Result<Self, Self::Error> {
+impl RawOpcode {
+    /// Decodes the opcode and resolves its operand. Pure: only `peek`s the bus.
+    pub fn to_instruction<B: Bus>(
+        self,
+        state: &CpuState,
+        bus: &B,
+    ) -> Result<Instruction, DecodeError> {
+        let mode = self.try_into()?;
+        let at = state.pc.wrapping_add(1);
+        let arg = match InstructionLength::from(mode).get() {
+            2 => u16::from(bus.peek(at)),
+            3 => bus.peek16(at),
+            _ => 0,
+        };
         Ok(Instruction {
-            opcode: raw.try_into()?,
-            mode: raw.try_into()?,
-            cycles: raw.try_into()?,
+            opcode: self.try_into()?,
+            mode,
+            cycles: self.try_into()?,
+            arg,
+            operand: Operand::resolve(state, mode, bus),
         })
     }
 }
 
-pub type Executor<B> = fn(instruction: Instruction, state: &CpuState, bus: &B) -> StepResult;
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bus::SystemBus;
+
+    fn decode(byte: u8) -> Result<Instruction, DecodeError> {
+        RawOpcode(byte).to_instruction(&CpuState::default(), &SystemBus::new())
+    }
 
     #[test]
     fn decodes_every_official_opcode_to_a_unique_instruction() {
-        let decoded: Vec<Instruction> = (0..=255u8)
-            .filter_map(|byte| Instruction::try_from(RawOpcode(byte)).ok())
-            .collect();
+        let decoded: Vec<Instruction> = (0..=255u8).filter_map(|byte| decode(byte).ok()).collect();
 
         for (i, a) in decoded.iter().enumerate() {
             assert!(!decoded[i + 1..].contains(a), "duplicate {a:?}");
@@ -384,8 +319,32 @@ mod tests {
     }
 
     #[test]
+    fn debug_prints_the_real_operand_bytes() {
+        let mut bus = SystemBus::new();
+        let state = CpuState {
+            pc: 0x200,
+            ..Default::default()
+        };
+        // (program, expected)
+        let cases: [(&[u8], &str); 5] = [
+            (&[0xBD, 0x01, 0x01], "LDA $0101,X"),
+            (&[0xA9, 0x42], "LDA #$42"),
+            (&[0xA1, 0x10], "LDA ($10,X)"),
+            (&[0x6C, 0x34, 0x12], "JMP ($1234)"),
+            (&[0xD0, 0x10], "BNE $0212"),
+        ];
+        for (program, expected) in cases {
+            for (i, byte) in program.iter().enumerate() {
+                bus.write(0x200 + i as u16, *byte);
+            }
+            let instr = RawOpcode(program[0]).to_instruction(&state, &bus).unwrap();
+            assert_eq!(format!("{instr:?}"), expected);
+        }
+    }
+
+    #[test]
     fn decodes_mode_with_opcode() {
-        let lda = Instruction::try_from(RawOpcode(0xB5)).unwrap();
+        let lda = decode(0xB5).unwrap();
         assert_eq!(lda.opcode, Opcode::LDA);
         assert_eq!(lda.mode, AddressingMode::ZeroPageIndexed(CpuRegister::X));
     }

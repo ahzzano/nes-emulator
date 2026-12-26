@@ -7,6 +7,7 @@ use crate::{
 
 pub mod executor;
 pub mod instructions;
+pub mod operand;
 
 pub struct InstructionLength(u8);
 #[derive(Clone, Copy)]
@@ -165,8 +166,8 @@ impl Cpu {
         bus.peek(self.state.pc)
     }
 
-    pub fn decode(&self, opcode: RawOpcode) -> Result<Instruction, DecodeError> {
-        opcode.try_into()
+    pub fn decode(&self, opcode: RawOpcode, bus: &impl Bus) -> Result<Instruction, DecodeError> {
+        opcode.to_instruction(&self.state, bus)
     }
 
     pub fn execute(&self, instr: Instruction, bus: &impl Bus) -> StepResult {
@@ -198,7 +199,7 @@ impl FlagRegister {
     }
 
     #[must_use]
-    pub fn get_flag(&self, flag: CpuFlag) -> bool {
+    pub fn flag(&self, flag: CpuFlag) -> bool {
         self.0 & u8::from(flag) != 0
     }
 }
@@ -285,7 +286,7 @@ impl CpuState {
 
     #[must_use]
     pub fn flag(&self, flag: CpuFlag) -> bool {
-        self.flags.get_flag(flag)
+        self.flags.flag(flag)
     }
 
     pub fn set_flag(&mut self, flag: CpuFlag, value: bool) -> &mut Self {
@@ -312,26 +313,21 @@ impl CpuState {
 
 pub struct ResultBuilder {
     state: CpuState,
-    effects: Option<Effects>,
-    cycles: Option<Cycles>,
+    effects: Effects,
+    cycles: Cycles,
 }
 
 impl ResultBuilder {
     pub fn with_effects(&mut self, effects: Effects) -> &mut Self {
-        self.effects = Some(effects);
-        self
-    }
-
-    pub fn with_cycles(&mut self, cycles: Cycles) -> &mut Self {
-        self.cycles = Some(cycles);
+        self.effects = effects;
         self
     }
 
     pub fn build(&mut self) -> StepResult {
         StepResult {
             state: self.state,
-            effects: self.effects.unwrap_or(Effects::new()),
-            cycles: self.cycles.unwrap_or(Cycles(4)),
+            effects: self.effects,
+            cycles: self.cycles,
         }
     }
 }
@@ -343,11 +339,12 @@ pub struct StepResult {
 }
 
 impl StepResult {
-    pub fn new(state: CpuState) -> ResultBuilder {
+    /// `cycles` is final, penalties included. Effects default to none.
+    pub fn builder(state: CpuState, cycles: Cycles) -> ResultBuilder {
         ResultBuilder {
-            state: state,
-            effects: None,
-            cycles: None,
+            state,
+            effects: Effects::new(),
+            cycles,
         }
     }
 
