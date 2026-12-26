@@ -1,6 +1,6 @@
 # 0001. Pure CPU step with a separate store phase
 
-Status: accepted
+Status: accepted. Only exec is implemented so far (`Cpu::fetch`/`decode`/`execute`). `step`, `store`, `Interrupt`, `CpuError`, `StepResult.before`/`instruction`, `Display`, `Machine`, save states and `Backend` are planned.
 
 ## Context
 

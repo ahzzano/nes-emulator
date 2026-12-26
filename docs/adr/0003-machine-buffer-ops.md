@@ -9,7 +9,7 @@ ADR 0002 made each instruction a pure function `(&mut CpuState, Option<u8>) -> O
 ## Decision
 
 - An `Op` is `fn(&mut MachineBuffer<B>)`. It takes no operand byte and returns none.
-- `MachineBuffer` holds a copy of the `CpuState`, a `BusBuffer` and the resolved `Operand`. Ops read and write registers, flags, the operand and the stack through it, so each `match` arm in `execute` shows the instruction's logic. Every bus access is recorded as an `Effect` (ADR 0002).
+- `MachineBuffer` borrows a copy of the `CpuState` (made in `Family::run`), a `BusBuffer` and the resolved `Operand`. Ops read and write registers, flags, the operand and the stack through it, so each `match` arm in `execute` shows the instruction's logic. Every bus access is recorded as an `Effect` (ADR 0002).
 - A `Family` owns what is the same for every instruction of that shape: the dummy reads, the cycle penalties (page cross, taken branch) and building the `StepResult`. `run` resolves the operand, advances PC by the instruction length, then calls the family. The `Op` therefore sees PC already advanced.
 - `operand_rmw` does the 6502's write-back of the old value before the new one. In accumulator mode it goes through A and leaves the bus alone.
 - `Branch` ops call `branch_if`, which sets PC to the target and marks the branch taken; the family adds the cycles.
