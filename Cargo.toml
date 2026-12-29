@@ -5,3 +5,4 @@ edition = "2024"
 license-file = "LICENSE"
 
 [dependencies]
+serde = "1.0.230"
