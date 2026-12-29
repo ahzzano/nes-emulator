@@ -1,6 +1,10 @@
 # NES Emulator 
 An NES Emulator written in Rust
 
+## Structure 
+- `/src` - Source Code
+- `/roms` - Test roms
+
 ## Resources 
 
 When implementing certain things, always consult the technical documentation
