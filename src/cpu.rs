@@ -1,5 +1,7 @@
 use std::ops::Add;
 
+use serde::Serialize;
+
 use crate::{
     bus::{Bus, Effects},
     cpu::instructions::{DecodeError, Instruction},
@@ -8,6 +10,15 @@ use crate::{
 pub(crate) mod executor;
 pub mod instructions;
 pub mod operand;
+
+pub enum Interrupt {
+    NMI,
+}
+
+#[derive(Debug)]
+pub enum CpuError {
+    DecodeError(DecodeError),
+}
 
 pub struct InstructionLength(u8);
 #[derive(Clone, Copy)]
@@ -31,6 +42,24 @@ pub struct Cycles(u8);
 impl Cycles {
     pub fn get(&self) -> u8 {
         self.0
+    }
+}
+
+/// CPU cycles elapsed since power-on: a running total, unlike `Cycles`, the cost of one step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct CycleCount(u64);
+
+impl CycleCount {
+    pub fn get(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Add<Cycles> for CycleCount {
+    type Output = CycleCount;
+
+    fn add(self, rhs: Cycles) -> Self::Output {
+        Self(self.0 + u64::from(rhs.get()))
     }
 }
 
@@ -125,6 +154,9 @@ impl From<CpuFlag> for u8 {
 
 const RESET_VECTOR: u16 = 0xFFFC;
 
+/// Cycles the reset sequence takes, at power-on and on every later reset.
+const RESET_CYCLES: Cycles = Cycles(7);
+
 pub struct Cpu {
     state: CpuState,
 }
@@ -136,13 +168,14 @@ impl Cpu {
     pub fn new(bus: &impl Bus) -> Self {
         let mut state = CpuState {
             sp: 0xFD,
+            cycles: CycleCount::default() + RESET_CYCLES,
             ..CpuState::default()
         };
         state.set_pc(bus.peek16(RESET_VECTOR));
         Self { state }
     }
 
-    /// Jumps to the address stored at the reset vector, sets I and drops SP by 3.
+    /// Jumps to the address stored at the reset vector, sets I, drops SP by 3 and takes 7 cycles.
     #[must_use]
     pub fn reset(self, bus: &impl Bus) -> Self {
         let mut state = self.state;
@@ -150,6 +183,7 @@ impl Cpu {
             .set_sp(state.sp.wrapping_sub(3))
             .set_pc(bus.peek16(RESET_VECTOR))
             .set_flag(CpuFlag::InterruptDisable, true);
+        state.cycles = state.cycles + RESET_CYCLES;
         Self { state }
     }
 
@@ -173,9 +207,23 @@ impl Cpu {
     pub fn execute(&self, instr: Instruction, bus: &impl Bus) -> StepResult {
         executor::execute(instr, &self.state, bus)
     }
+
+    pub fn step(
+        &self,
+        bus: &impl Bus,
+        _interrupt: Option<Interrupt>,
+    ) -> Result<StepResult, CpuError> {
+        let current = self.fetch(bus);
+        let decoded = self
+            .decode(RawOpcode(current), bus)
+            .map_err(CpuError::DecodeError)?;
+        let result = self.execute(decoded, bus);
+
+        Ok(result)
+    }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct FlagRegister(u8);
 
 impl From<u8> for FlagRegister {
@@ -216,7 +264,7 @@ impl Default for FlagRegister {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct CpuState {
     accumulator: u8,
     x: u8,
@@ -224,6 +272,8 @@ pub struct CpuState {
     sp: u8,
     pc: u16,
     flags: FlagRegister,
+    /// CPU cycles elapsed since power-on.
+    cycles: CycleCount,
 }
 
 impl CpuState {
@@ -246,6 +296,10 @@ impl CpuState {
     }
 
     #[must_use]
+    pub fn cycles(&self) -> CycleCount {
+        self.cycles
+    }
+
     pub fn pc(&self) -> u16 {
         self.pc
     }
@@ -342,7 +396,10 @@ impl StepResult {
     /// `cycles` is final, penalties included. Effects default to none.
     pub fn builder(state: CpuState, cycles: Cycles) -> ResultBuilder {
         ResultBuilder {
-            state,
+            state: CpuState {
+                cycles: state.cycles + cycles,
+                ..state
+            },
             effects: Effects::new(),
             cycles,
         }
@@ -392,6 +449,7 @@ mod tests {
 
         assert_eq!(cpu.context().pc, 0xC000);
         assert_eq!(cpu.context().sp, 0xFA);
+        assert_eq!(cpu.context().cycles().get(), 14);
         assert!(cpu.context().flag(CpuFlag::InterruptDisable));
     }
 
