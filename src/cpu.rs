@@ -10,6 +10,8 @@ use crate::{
 pub(crate) mod executor;
 pub mod instructions;
 pub mod operand;
+#[cfg(test)]
+mod test_support;
 
 pub enum Interrupt {
     NMI,
@@ -211,8 +213,10 @@ impl Cpu {
     pub fn step(
         &self,
         bus: &impl Bus,
-        _interrupt: Option<Interrupt>,
+        interrupt: Option<Interrupt>,
     ) -> Result<StepResult, CpuError> {
+        // Dropping it silently would lose NMIs once the PPU exists.
+        assert!(interrupt.is_none(), "interrupts are not implemented yet");
         let current = self.fetch(bus);
         let decoded = self
             .decode(RawOpcode(current), bus)
@@ -429,6 +433,13 @@ mod tests {
         bus.write(RESET_VECTOR, lo);
         bus.write(RESET_VECTOR + 1, hi);
         bus
+    }
+
+    #[test]
+    #[should_panic(expected = "interrupts are not implemented")]
+    fn step_refuses_an_interrupt_instead_of_dropping_it() {
+        let bus = bus_with_reset_vector(0x8000);
+        let _ = Cpu::new(&bus).step(&bus, Some(Interrupt::NMI));
     }
 
     #[test]
