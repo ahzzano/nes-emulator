@@ -29,6 +29,12 @@ pub struct Effects {
     len: u8,
 }
 
+impl Default for Effects {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Effects {
     pub fn new() -> Self {
         Self {
@@ -95,6 +101,12 @@ impl<'a, B: Bus> BusBuffer<'a, B> {
 pub struct SystemBus {
     memory: Memory,
     cartridge: Option<Cartridge>,
+}
+
+impl Default for SystemBus {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SystemBus {
