@@ -3,6 +3,7 @@
 pub mod apu;
 pub mod bus;
 pub mod cpu;
+pub mod loader;
 pub mod memory;
 pub mod ppu;
 

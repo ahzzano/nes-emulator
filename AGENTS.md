@@ -1,4 +1,5 @@
 # NES Emulator 
+An NES Emulator written in Rust
 
 ## Resources 
 
