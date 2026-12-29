@@ -60,7 +60,7 @@ impl NES {
         self
     }
 
-    pub fn store(&mut self, result: &StepResult) {
+    fn store(&mut self, result: &StepResult) {
         let effects = result.effects();
 
         for e in effects.iter() {
