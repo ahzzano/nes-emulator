@@ -22,7 +22,15 @@ impl NES {
     }
 
     pub fn new() -> Self {
-        let bus = bus::SystemBus::new();
+        Self::with_bus(bus::SystemBus::new())
+    }
+
+    /// The cartridge goes into the bus first because `Cpu::new` reads the reset vector from it.
+    pub fn load(cartridge: loader::Cartridge) -> Self {
+        Self::with_bus(bus::SystemBus::with_cartridge(cartridge))
+    }
+
+    fn with_bus(bus: bus::SystemBus) -> Self {
         Self {
             cpu: cpu::Cpu::new(&bus),
             bus,

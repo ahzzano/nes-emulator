@@ -1,4 +1,4 @@
-use crate::memory::Memory;
+use crate::{loader::Cartridge, memory::Memory};
 
 pub trait Bus {
     /// Side-effect-free read. What `step` uses. Open bus if unmapped.
@@ -94,31 +94,44 @@ impl<'a, B: Bus> BusBuffer<'a, B> {
 
 pub struct SystemBus {
     memory: Memory,
+    cartridge: Option<Cartridge>,
 }
 
 impl SystemBus {
     pub fn new() -> Self {
         Self {
             memory: Memory::default(),
+            cartridge: None,
+        }
+    }
+
+    /// Plugs a cartridge in. Without one, `$8000-$FFFF` falls back to plain memory.
+    pub fn with_cartridge(cartridge: Cartridge) -> Self {
+        Self {
+            cartridge: Some(cartridge),
+            ..Self::new()
         }
     }
 }
 
 impl Bus for SystemBus {
     fn peek(&self, addr: u16) -> u8 {
-        match addr {
+        match (addr, &self.cartridge) {
+            (0x8000..=0xFFFF, Some(cart)) => cart.peek(addr),
             _ => self.memory.peek(addr),
         }
     }
 
     fn read(&mut self, addr: u16) -> u8 {
-        match addr {
+        match (addr, self.cartridge.as_mut()) {
+            (0x8000..=0xFFFF, Some(cart)) => cart.read(addr),
             _ => self.memory.read(addr),
         }
     }
 
     fn write(&mut self, addr: u16, value: u8) {
-        match addr {
+        match (addr, self.cartridge.as_mut()) {
+            (0x8000..=0xFFFF, Some(cart)) => cart.write(addr, value),
             _ => self.memory.write(addr, value),
         }
     }
@@ -127,6 +140,37 @@ impl Bus for SystemBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loader::{INesLoader, RomLoader};
+
+    /// One 16 KiB PRG bank filled with `fill`, with `vector` at the reset vector (`$FFFC`).
+    fn bus_with_rom(fill: u8, vector: u16) -> SystemBus {
+        let mut data = vec![0; 16];
+        data[..4].copy_from_slice(b"NES\x1A");
+        data[4] = 1;
+        data.extend(vec![fill; 16 * 1024]);
+        let [lo, hi] = vector.to_le_bytes();
+        let end = data.len();
+        data[end - 4] = lo; // $FFFC in a mirrored 16 KiB bank
+        data[end - 3] = hi;
+        let cart = INesLoader::parse(&data).unwrap().get_cartridge().unwrap();
+        SystemBus::with_cartridge(cart)
+    }
+
+    #[test]
+    fn rom_range_goes_to_the_cartridge_and_the_rest_to_memory() {
+        let mut bus = bus_with_rom(0xAA, 0x8000);
+        assert_eq!(bus.peek(0x8000), 0xAA);
+        assert_eq!(bus.read(0xC000), 0xAA);
+        bus.write(0x8000, 0x55); // ROM: ignored
+        assert_eq!(bus.peek(0x8000), 0xAA);
+        bus.write(0x0200, 0x42);
+        assert_eq!(bus.peek(0x0200), 0x42);
+    }
+
+    #[test]
+    fn peek16_reads_the_reset_vector_from_the_cartridge() {
+        assert_eq!(bus_with_rom(0, 0xC123).peek16(0xFFFC), 0xC123);
+    }
 
     #[test]
     #[should_panic(expected = "more than 4 bus effects")]
