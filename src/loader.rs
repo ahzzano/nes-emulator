@@ -88,6 +88,8 @@ pub enum RomError {
     BadRom,
     BadHeader,
     Nes2Unsupported,
+    /// Only mapper 0 (NROM) is implemented.
+    UnsupportedMapper(u8),
 }
 
 impl fmt::Display for RomError {
@@ -97,6 +99,7 @@ impl fmt::Display for RomError {
             RomError::BadRom => write!(f, "ROM file is truncated"),
             RomError::BadHeader => write!(f, "not an iNES file (bad magic)"),
             RomError::Nes2Unsupported => write!(f, "NES 2.0 ROMs are not supported"),
+            RomError::UnsupportedMapper(n) => write!(f, "mapper {n} is not supported"),
         }
     }
 }
@@ -165,6 +168,9 @@ impl RomLoader for INesLoader {
     }
 
     fn get_cartridge(self) -> Result<Cartridge, RomError> {
+        if self.mapper != 0 {
+            return Err(RomError::UnsupportedMapper(self.mapper));
+        }
         Ok(Cartridge {
             prog: self.program_data,
             chr: self.chr_data.unwrap_or_default(),
@@ -225,6 +231,14 @@ mod tests {
         assert_eq!(cart.peek(0x7FFF), 0);
         cart.write(0x8000, 0xFF);
         assert_eq!(cart.peek(0x8000), 0x11);
+    }
+
+    #[test]
+    fn get_cartridge_rejects_mappers_other_than_nrom() {
+        let loader = INesLoader::parse(&rom(1, 0, 0x40)).unwrap(); // mapper 4
+        let err = loader.get_cartridge().err().unwrap();
+        assert!(matches!(err, RomError::UnsupportedMapper(4)));
+        assert_eq!(err.to_string(), "mapper 4 is not supported");
     }
 
     #[test]
