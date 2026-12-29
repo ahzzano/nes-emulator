@@ -2,8 +2,14 @@
 An NES Emulator written in Rust
 
 ## Structure 
+
 - `/src` - Source Code
-- `/roms` - Test roms
+- `/tests` - Where the test files live. All tests here must be integration tests using a valid test ROM
+    - `/roms` - The various test roms and other related files (i.e. log files) live here
+
+## Rules 
+
+1. Avoid writing files that reach up to 1000+ lines. This is a sign that things in the module should be split up
 
 ## Resources 
 

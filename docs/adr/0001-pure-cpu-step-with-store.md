@@ -1,6 +1,6 @@
 # 0001. Pure CPU step with a separate store phase
 
-Status: accepted. Only exec is implemented so far (`Cpu::fetch`/`decode`/`execute`). `step`, `store`, `Interrupt`, `CpuError`, `StepResult.before`/`instruction`, `Display`, `Machine`, save states and `Backend` are planned.
+Status: accepted. Implemented: `Cpu::fetch`/`decode`/`execute`/`step`, `CpuError`, `NES::store` and `NES::step`, and an `Interrupt` enum (NMI only; `step` panics if given one). Planned: interrupt handling, `StepResult.before`/`instruction`, `Display`, DMA stalls, save states and `Backend`.
 
 ## Context
 
@@ -9,10 +9,10 @@ We want to debug CPU state per instruction and to save/load the whole machine. A
 ## Decision
 
 - Add a fourth phase, **store**: fetch → decode → exec → store.
-- `step(&Cpu, &dyn Bus, Option<Interrupt>) -> Result<StepResult, CpuError>` is pure over the CPU. Reads go through side-effect-free `Bus::peek`. It returns `StepResult { before, after, instruction, effects, cycles }`.
-- `store(&mut Cpu, &mut Bus, StepResult)` replays read effects (so side effects like clearing vblank on `$2002` happen), then write effects, then sets the CPU state to `after`.
-- Illegal opcodes return `Err(CpuError::UnknownOpcode { pc, opcode })` and nothing changes. Unmapped reads return open-bus values, not errors.
-- One step is one whole instruction (or the 7-cycle interrupt sequence). DMA stalls (`$4014`) are added by the `Machine`, which sees the write effect.
+- `step(&Cpu, &impl Bus, Option<Interrupt>) -> Result<StepResult, CpuError>` is pure over the CPU. Reads go through side-effect-free `Bus::peek`. It returns `StepResult { before, after, instruction, effects, cycles }`.
+- `store` (today `NES::store(&mut self, &StepResult)`) replays the effects in the order the instruction performed them, so side effects like clearing vblank on `$2002` happen and a dummy write stays after its read, then sets the CPU state to `after`.
+- Illegal opcodes return `Err(CpuError::DecodeError(..))` and nothing changes. Unmapped reads return open-bus values, not errors.
+- One step is one whole instruction (or the 7-cycle interrupt sequence). DMA stalls (`$4014`) are added by the `NES` struct, which sees the write effect.
 - The PPU and APU use `tick(cycles)` and mutate themselves. They do not use step/store. The CPU never reads their state directly; they communicate through the bus and interrupt lines.
 - Save states cover the whole machine (CPU, RAM, PPU, APU, mapper) via `serde` + `postcard`, taken only between instructions. Header: magic, format version (u16), ROM CRC32. Mismatch is refused with no migration. Framebuffer and audio buffers are not saved.
 - Rendering backends (Raylib, SDL) sit behind a `Backend` trait and only present pixels, queue audio and poll input.
