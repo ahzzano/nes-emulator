@@ -22,3 +22,9 @@
 | **BusBuffer** | Wraps the bus for one instruction: values come from `peek`, every data access is recorded as an `Effect` for `store` to replay. |
 | **Op** | The per-instruction logic, `fn(&mut MachineBuffer<B>)`. Reads and writes its own operand; takes and returns no byte. |
 | **Family** | How an instruction touches the bus (`Read`, `Store`, `Rmw`, `Implied`, `Control`, `Branch`). Owns the dummy reads, cycle penalties and the `StepResult`; the `Op` owns everything else. |
+| **iNES** | The `.nes` ROM file format: a 16-byte header (sizes, mapper number, mirroring, battery flag), an optional 512-byte trainer, PRG-ROM, then CHR-ROM. NES 2.0 is a different, extended header and is rejected. |
+| **Cartridge** | The game board as the CPU sees it. Plugged into the **Bus**, which sends it the CPU addresses `$8000-$FFFF`. A 16 KiB PRG-ROM repeats across that range. Writes are ignored. |
+| **PRG-ROM** | The cartridge's program code and read-only data. The CPU reads it. Sized in 16 KiB units in the header. |
+| **CHR** | The cartridge's graphics tiles. Only the PPU reads them. CHR-ROM is fixed on the board; a header size of 0 means CHR-RAM, which the game fills at runtime. Sized in 8 KiB units. |
+| **PRG-RAM** | Optional work RAM on the cartridge at `$6000-$7FFF`, battery-backed when the header says so. The loader reads its size (0 means 8 KiB); nothing uses it yet. |
+| **Mapper** | *Planned, not in code.* The board logic that decides which part of a large PRG-ROM or CHR is visible, switched by CPU writes to `$8000+`. Only the fixed layout of mapper 0 (NROM) exists today, inside **Cartridge**. |
