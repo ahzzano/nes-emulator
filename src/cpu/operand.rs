@@ -178,3 +178,123 @@ impl Operand {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::test_support::{MockBus, state_at};
+
+    fn resolved(mode: AddressingMode, state: &CpuState, operand: &[u8]) -> Operand {
+        let mut bus = MockBus::new();
+        bus.load(state.pc.wrapping_add(1), operand);
+        Operand::resolve(state, mode, &bus)
+    }
+
+    #[test]
+    fn resolves_zero_page_indexing_wrapping_in_page_zero() {
+        let state = CpuState {
+            pc: 0x200,
+            x: 1,
+            ..Default::default()
+        };
+        let op = resolved(
+            AddressingMode::ZeroPageIndexed(CpuRegister::X),
+            &state,
+            &[0xFF],
+        );
+        assert_eq!(op.addr(), 0x0000);
+        assert!(!op.page_crossed());
+    }
+
+    #[test]
+    fn resolves_absolute_little_endian() {
+        let op = resolved(AddressingMode::Absolute, &state_at(0x200), &[0x34, 0x12]);
+        assert_eq!(op.addr(), 0x1234);
+    }
+
+    #[test]
+    fn resolves_absolute_indexed_without_crossing() {
+        let state = CpuState {
+            pc: 0x200,
+            x: 5,
+            ..Default::default()
+        };
+        let mode = AddressingMode::AbsoluteIndexed(CpuRegister::X);
+        let op = resolved(mode, &state, &[0xF0, 0x12]);
+        assert_eq!(op.addr(), 0x12F5);
+        assert!(!op.page_crossed());
+    }
+
+    #[test]
+    fn resolves_absolute_indexed_crossing_a_page_with_dummy_address() {
+        let state = CpuState {
+            pc: 0x200,
+            x: 0x20,
+            ..Default::default()
+        };
+        let mode = AddressingMode::AbsoluteIndexed(CpuRegister::X);
+        let op = resolved(mode, &state, &[0xF0, 0x12]);
+        assert_eq!(op.addr(), 0x1310);
+        assert!(op.page_crossed());
+        assert_eq!(op.dummy(), Some(0x1210));
+    }
+
+    #[test]
+    fn resolves_indirect_x_with_pointer_wrapping_in_page_zero() {
+        let state = CpuState {
+            pc: 0x200,
+            x: 1,
+            ..Default::default()
+        };
+        let mut bus = MockBus::new();
+        bus.load(0x201, &[0xFE]);
+        bus.load(0x00FF, &[0x34]);
+        bus.load(0x0000, &[0x12]);
+        assert_eq!(
+            Operand::resolve(&state, AddressingMode::IndirectX, &bus).addr(),
+            0x1234
+        );
+    }
+
+    #[test]
+    fn resolves_indirect_y_crossing_a_page() {
+        let state = CpuState {
+            pc: 0x200,
+            y: 0x20,
+            ..Default::default()
+        };
+        let mut bus = MockBus::new();
+        bus.load(0x201, &[0x10]);
+        bus.load(0x0010, &[0xF0, 0x12]);
+        let op = Operand::resolve(&state, AddressingMode::IndirectY, &bus);
+        assert_eq!(op.addr(), 0x1310);
+        assert!(op.page_crossed());
+        assert_eq!(op.dummy(), Some(0x1210));
+    }
+
+    #[test]
+    fn resolves_indirect_with_the_page_boundary_bug() {
+        let mut bus = MockBus::new();
+        bus.load(0x201, &[0xFF, 0x12]);
+        bus.load(0x12FF, &[0x34]);
+        bus.load(0x1200, &[0x56]);
+        bus.load(0x1300, &[0x99]);
+        let op = Operand::resolve(&state_at(0x200), AddressingMode::Indirect, &bus);
+        assert_eq!(op.addr(), 0x5634);
+    }
+
+    #[test]
+    fn resolves_relative_offsets_and_page_crossing() {
+        let cases = [
+            (0x2000, 0x10, 0x2012, false),
+            (0x2000, 0xFE, 0x2000, false),
+            (0x20FD, 0x10, 0x210F, true),
+            (0x2100, 0xF0, 0x20F2, true),
+        ];
+        for (pc, offset, target, cross) in cases {
+            let op = resolved(AddressingMode::Relative, &state_at(pc), &[offset]);
+            assert_eq!(op.addr(), target, "pc {pc:#X} offset {offset:#X}");
+            assert_eq!(op.page_crossed(), cross, "pc {pc:#X} offset {offset:#X}");
+        }
+    }
+}
