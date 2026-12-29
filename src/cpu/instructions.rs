@@ -71,6 +71,7 @@ pub enum Opcode {
     CMP,
     CPX,
     CPY,
+    DCP,
     DEC,
     DEX,
     DEY,
@@ -78,8 +79,10 @@ pub enum Opcode {
     INC,
     INX,
     INY,
+    ISB,
     JMP,
     JSR,
+    LAX,
     LDA,
     LDX,
     LDY,
@@ -90,14 +93,19 @@ pub enum Opcode {
     PHP,
     PLA,
     PLP,
+    RLA,
     ROL,
     ROR,
+    RRA,
     RTI,
     RTS,
+    SAX,
     SBC,
     SEC,
     SED,
     SEI,
+    SLO,
+    SRE,
     STA,
     STX,
     STY,
@@ -107,6 +115,32 @@ pub enum Opcode {
     TXA,
     TXS,
     TYA,
+}
+
+/// The unofficial NOPs: they read an operand (if any) and do nothing with it.
+const fn is_unofficial_nop(b: u8) -> bool {
+    matches!(
+        b,
+        0x1A | 0x3A | 0x5A | 0x7A | 0xDA | 0xFA // implied
+        | 0x80 | 0x82 | 0x89 | 0xC2 | 0xE2 // immediate
+        | 0x04 | 0x44 | 0x64 // zero page
+        | 0x14 | 0x34 | 0x54 | 0x74 | 0xD4 | 0xF4 // zero page,X
+        | 0x0C // absolute
+        | 0x1C | 0x3C | 0x5C | 0x7C | 0xDC | 0xFC // absolute,X
+    )
+}
+
+/// The stable `xxxxxx11` opcodes: SLO RLA SRE RRA SAX LAX DCP ISB (picked by the top three
+/// bits) plus the `$EB` duplicate of SBC. The unstable ones (ANC, ALR, ARR, XAA, AXS, AHX,
+/// TAS, LAS) are not supported.
+const fn is_stable_illegal(b: u8) -> bool {
+    let (group, mode) = (b >> 5, (b >> 2) & 0b111);
+    b & 0b11 == 0b11
+        && match (group, mode) {
+            (7, 2) => true,
+            (_, 2) | (4, 4 | 6 | 7) | (5, 6) => false,
+            _ => true,
+        }
 }
 
 /// Decoding: every opcode byte maps to one mnemonic, one addressing mode and one base
@@ -119,6 +153,9 @@ impl TryFrom<RawOpcode> for Opcode {
         use Opcode::*;
         let b = raw.0;
         let unknown = DecodeError::UnknownOpcode(b);
+        if is_unofficial_nop(b) {
+            return Ok(NOP);
+        }
         match b & 0b11 {
             0b00 => Ok(match b {
                 0x00 => BRK,
@@ -155,12 +192,9 @@ impl TryFrom<RawOpcode> for Opcode {
                 0xA0 | 0xA4 | 0xB4 | 0xAC | 0xBC => LDY,
                 0xC0 | 0xC4 | 0xCC => CPY,
                 0xE0 | 0xE4 | 0xEC => CPX,
-                // Unofficial NOPs
-                0x04 | 0x14 | 0x0C | 0x1C => NOP,
                 _ => return Err(unknown),
             }),
             // aaabbb01: aaa picks the instruction
-            0b01 if b == 0x89 => Err(unknown), // STA #imm doesn't exist
             0b01 => Ok([ORA, AND, EOR, ADC, STA, LDA, CMP, SBC][usize::from(b >> 5)]),
             0b10 => match b {
                 0x8A => Ok(TXA),
@@ -179,6 +213,10 @@ impl TryFrom<RawOpcode> for Opcode {
                     }
                 }
             },
+            0b11 if b == 0xEB => Ok(SBC),
+            0b11 if is_stable_illegal(b) => {
+                Ok([SLO, RLA, SRE, RRA, SAX, LAX, DCP, ISB][usize::from(b >> 5)])
+            }
             _ => Err(DecodeError::IllegalOpcode(b)),
         }
     }
@@ -192,22 +230,31 @@ impl TryFrom<RawOpcode> for AddressingMode {
         use CpuRegister::{X, Y};
         let b = raw.0;
         let unknown = DecodeError::UnknownOpcode(b);
+        if is_unofficial_nop(b) {
+            return Ok(match b {
+                0x1A | 0x3A | 0x5A | 0x7A | 0xDA | 0xFA => Implicit,
+                0x80 | 0x82 | 0x89 | 0xC2 | 0xE2 => Immediate,
+                0x04 | 0x44 | 0x64 => ZeroPage,
+                0x14 | 0x34 | 0x54 | 0x74 | 0xD4 | 0xF4 => ZeroPageIndexed(X),
+                0x0C => Absolute,
+                _ => AbsoluteIndexed(X),
+            });
+        }
         match b & 0b11 {
             0b00 => match b {
                 0x00 | 0x08 | 0x18 | 0x28 | 0x38 | 0x40 | 0x48 | 0x58 | 0x60 | 0x68 | 0x78
                 | 0x88 | 0x98 | 0xA8 | 0xB8 | 0xC8 | 0xD8 | 0xE8 | 0xF8 => Ok(Implicit),
                 0x10 | 0x30 | 0x50 | 0x70 | 0x90 | 0xB0 | 0xD0 | 0xF0 => Ok(Relative),
-                0x20 | 0x2C | 0x4C | 0x8C | 0xAC | 0xCC | 0xEC | 0x0C => Ok(Absolute),
+                0x20 | 0x2C | 0x4C | 0x8C | 0xAC | 0xCC | 0xEC => Ok(Absolute),
                 0x6C => Ok(Indirect),
-                0x24 | 0x84 | 0xA4 | 0xC4 | 0xE4 | 0x04 => Ok(ZeroPage),
+                0x24 | 0x84 | 0xA4 | 0xC4 | 0xE4 => Ok(ZeroPage),
                 0xA0 | 0xC0 | 0xE0 => Ok(Immediate),
-                0x94 | 0xB4 | 0x14 => Ok(ZeroPageIndexed(X)),
-                0xBC | 0x1C => Ok(AbsoluteIndexed(X)),
+                0x94 | 0xB4 => Ok(ZeroPageIndexed(X)),
+                0xBC => Ok(AbsoluteIndexed(X)),
                 _ => Err(unknown),
             },
             // aaabbb01: bbb picks the addressing mode
             0b01 => match (b >> 2) & 0b111 {
-                2 if b == 0x89 => Err(unknown), // STA #imm doesn't exist
                 0 => Ok(IndirectX),
                 1 => Ok(ZeroPage),
                 2 => Ok(Immediate),
@@ -233,6 +280,21 @@ impl TryFrom<RawOpcode> for AddressingMode {
                     _ => Err(unknown),
                 }
             }
+            0b11 if b == 0xEB => Ok(Immediate),
+            0b11 if is_stable_illegal(b) => {
+                let uses_y = matches!(b >> 5, 4 | 5); // SAX, LAX
+                match (b >> 2) & 0b111 {
+                    0 => Ok(IndirectX),
+                    1 => Ok(ZeroPage),
+                    3 => Ok(Absolute),
+                    4 => Ok(IndirectY),
+                    5 if uses_y => Ok(ZeroPageIndexed(Y)),
+                    5 => Ok(ZeroPageIndexed(X)),
+                    6 => Ok(AbsoluteIndexed(Y)),
+                    _ if uses_y => Ok(AbsoluteIndexed(Y)),
+                    _ => Ok(AbsoluteIndexed(X)),
+                }
+            }
             _ => Err(DecodeError::IllegalOpcode(b)),
         }
     }
@@ -244,22 +306,22 @@ impl TryFrom<RawOpcode> for AddressingMode {
 /// fixup cycle.
 #[rustfmt::skip]
 const BASE_CYCLES: [u8; 256] = [
-    7, 6, 0, 0, 3, 3, 5, 0, 3, 2, 2, 0, 4, 4, 6, 0,
-    2, 5, 0, 0, 4, 4, 6, 0, 2, 4, 0, 0, 4, 4, 7, 0,
-    6, 6, 0, 0, 3, 3, 5, 0, 4, 2, 2, 0, 4, 4, 6, 0,
-    2, 5, 0, 0, 0, 4, 6, 0, 2, 4, 0, 0, 0, 4, 7, 0,
-    6, 6, 0, 0, 0, 3, 5, 0, 3, 2, 2, 0, 3, 4, 6, 0,
-    2, 5, 0, 0, 0, 4, 6, 0, 2, 4, 0, 0, 0, 4, 7, 0,
-    6, 6, 0, 0, 0, 3, 5, 0, 4, 2, 2, 0, 5, 4, 6, 0,
-    2, 5, 0, 0, 0, 4, 6, 0, 2, 4, 0, 0, 0, 4, 7, 0,
-    0, 6, 0, 0, 3, 3, 3, 0, 2, 0, 2, 0, 4, 4, 4, 0,
-    2, 6, 0, 0, 4, 4, 4, 0, 2, 5, 2, 0, 0, 5, 0, 0,
-    2, 6, 2, 0, 3, 3, 3, 0, 2, 2, 2, 0, 4, 4, 4, 0,
-    2, 5, 0, 0, 4, 4, 4, 0, 2, 4, 2, 0, 4, 4, 4, 0,
-    2, 6, 0, 0, 3, 3, 5, 0, 2, 2, 2, 0, 4, 4, 6, 0,
-    2, 5, 0, 0, 0, 4, 6, 0, 2, 4, 0, 0, 0, 4, 7, 0,
-    2, 6, 0, 0, 3, 3, 5, 0, 2, 2, 2, 0, 4, 4, 6, 0,
-    2, 5, 0, 0, 0, 4, 6, 0, 2, 4, 0, 0, 0, 4, 7, 0,
+    7, 6, 0, 8, 3, 3, 5, 5, 3, 2, 2, 0, 4, 4, 6, 6,
+    2, 5, 0, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7,
+    6, 6, 0, 8, 3, 3, 5, 5, 4, 2, 2, 0, 4, 4, 6, 6,
+    2, 5, 0, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7,
+    6, 6, 0, 8, 3, 3, 5, 5, 3, 2, 2, 0, 3, 4, 6, 6,
+    2, 5, 0, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7,
+    6, 6, 0, 8, 3, 3, 5, 5, 4, 2, 2, 0, 5, 4, 6, 6,
+    2, 5, 0, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7,
+    2, 6, 2, 6, 3, 3, 3, 3, 2, 2, 2, 0, 4, 4, 4, 4,
+    2, 6, 0, 0, 4, 4, 4, 4, 2, 5, 2, 0, 0, 5, 0, 0,
+    2, 6, 2, 6, 3, 3, 3, 3, 2, 2, 2, 0, 4, 4, 4, 4,
+    2, 5, 0, 5, 4, 4, 4, 4, 2, 4, 2, 0, 4, 4, 4, 4,
+    2, 6, 2, 8, 3, 3, 5, 5, 2, 2, 2, 0, 4, 4, 6, 6,
+    2, 5, 0, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7,
+    2, 6, 2, 8, 3, 3, 5, 5, 2, 2, 2, 2, 4, 4, 6, 6,
+    2, 5, 0, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7,
 ];
 
 impl TryFrom<RawOpcode> for Cycles {
@@ -308,14 +370,20 @@ mod tests {
     }
 
     #[test]
-    fn decodes_every_official_opcode_to_a_unique_instruction() {
-        let decoded: Vec<Instruction> = (0..=255u8).filter_map(|byte| decode(byte).ok()).collect();
+    fn decodes_every_supported_opcode_and_the_distinct_ones_are_unique() {
+        let valid: Vec<u8> = (0..=255u8).filter(|&b| decode(b).is_ok()).collect();
+        // 151 official + 27 unofficial NOPs + 53 stable unofficial ops
+        assert_eq!(valid.len(), 231);
 
-        for (i, a) in decoded.iter().enumerate() {
-            assert!(!decoded[i + 1..].contains(a), "duplicate {a:?}");
+        // The unofficial NOPs and $EB (= SBC #imm) are duplicates by design.
+        let distinct: Vec<Instruction> = valid
+            .iter()
+            .filter(|&&b| !is_unofficial_nop(b) && b != 0xEB)
+            .map(|&b| decode(b).unwrap())
+            .collect();
+        for (i, a) in distinct.iter().enumerate() {
+            assert!(!distinct[i + 1..].contains(a), "duplicate {a:?}");
         }
-        // 151 official + 4 unofficial NOPs
-        assert_eq!(decoded.len(), 155);
     }
 
     #[test]
@@ -390,6 +458,51 @@ mod tests {
     }
 
     #[test]
+    fn unofficial_opcodes_decode_to_the_reference_mnemonic_mode_and_cycles() {
+        use CpuRegister::{X, Y};
+        let decode = |byte: u8| {
+            let raw = RawOpcode(byte);
+            (
+                Opcode::try_from(raw).unwrap(),
+                AddressingMode::try_from(raw).unwrap(),
+                Cycles::try_from(raw).unwrap().get(),
+            )
+        };
+        assert_eq!(decode(0x03), (Opcode::SLO, AddressingMode::IndirectX, 8));
+        assert_eq!(
+            decode(0x3F),
+            (Opcode::RLA, AddressingMode::AbsoluteIndexed(X), 7)
+        );
+        assert_eq!(decode(0x53), (Opcode::SRE, AddressingMode::IndirectY, 8));
+        assert_eq!(decode(0x67), (Opcode::RRA, AddressingMode::ZeroPage, 5));
+        assert_eq!(
+            decode(0x97),
+            (Opcode::SAX, AddressingMode::ZeroPageIndexed(Y), 4)
+        );
+        assert_eq!(decode(0xB3), (Opcode::LAX, AddressingMode::IndirectY, 5));
+        assert_eq!(
+            decode(0xBF),
+            (Opcode::LAX, AddressingMode::AbsoluteIndexed(Y), 4)
+        );
+        assert_eq!(
+            decode(0xDB),
+            (Opcode::DCP, AddressingMode::AbsoluteIndexed(Y), 7)
+        );
+        assert_eq!(
+            decode(0xF7),
+            (Opcode::ISB, AddressingMode::ZeroPageIndexed(X), 6)
+        );
+        assert_eq!(decode(0xEB), (Opcode::SBC, AddressingMode::Immediate, 2));
+        assert_eq!(decode(0x44), (Opcode::NOP, AddressingMode::ZeroPage, 3));
+        assert_eq!(decode(0xFA), (Opcode::NOP, AddressingMode::Implicit, 2));
+        assert_eq!(decode(0x82), (Opcode::NOP, AddressingMode::Immediate, 2));
+        // Unstable ones stay rejected.
+        for byte in [0x0B, 0x4B, 0x8B, 0x93, 0x9B, 0x9F, 0xAB, 0xBB, 0xCB] {
+            assert!(Opcode::try_from(RawOpcode(byte)).is_err(), "{byte:#04X}");
+        }
+    }
+
+    #[test]
     fn modes_match_the_reference() {
         use CpuRegister::{X, Y};
         let mode = |byte: u8| AddressingMode::try_from(RawOpcode(byte)).unwrap();
@@ -400,8 +513,8 @@ mod tests {
         assert_eq!(mode(0x4A), AddressingMode::Accumulator);
         assert!(AddressingMode::try_from(RawOpcode(0x9E)).is_err()); // SHX
         assert!(matches!(
-            Opcode::try_from(RawOpcode(0x03)),
-            Err(DecodeError::IllegalOpcode(0x03))
+            Opcode::try_from(RawOpcode(0x0B)), // ANC is unstable, unsupported
+            Err(DecodeError::IllegalOpcode(0x0B))
         ));
     }
 }

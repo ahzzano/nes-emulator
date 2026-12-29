@@ -241,6 +241,54 @@ fn compare<B: Bus>(s: &mut MachineBuffer<B>, lhs: u8, rhs: u8) {
         .set_nz(diff);
 }
 
+/// The read-modify-write cores, shared by the official ops and the unofficial ones that
+/// combine them (SLO, RLA, SRE, RRA, DCP, ISB). Each updates its own flags and returns the
+/// byte to write back.
+fn inc<B: Bus>(s: &mut MachineBuffer<B>, v: u8) -> u8 {
+    let r = v.wrapping_add(1);
+    s.cpu_mut().set_nz(r);
+    r
+}
+
+fn dec<B: Bus>(s: &mut MachineBuffer<B>, v: u8) -> u8 {
+    let r = v.wrapping_sub(1);
+    s.cpu_mut().set_nz(r);
+    r
+}
+
+fn asl<B: Bus>(s: &mut MachineBuffer<B>, v: u8) -> u8 {
+    let r = v << 1;
+    s.cpu_mut()
+        .set_flag(CpuFlag::Carry, v & 0x80 != 0)
+        .set_nz(r);
+    r
+}
+
+fn lsr<B: Bus>(s: &mut MachineBuffer<B>, v: u8) -> u8 {
+    let r = v >> 1;
+    s.cpu_mut().set_flag(CpuFlag::Carry, v & 1 != 0).set_nz(r);
+    r
+}
+
+fn rol<B: Bus>(s: &mut MachineBuffer<B>, v: u8) -> u8 {
+    let r = v << 1 | u8::from(s.cpu().flag(CpuFlag::Carry));
+    s.cpu_mut()
+        .set_flag(CpuFlag::Carry, v & 0x80 != 0)
+        .set_nz(r);
+    r
+}
+
+fn ror<B: Bus>(s: &mut MachineBuffer<B>, v: u8) -> u8 {
+    let r = v >> 1 | u8::from(s.cpu().flag(CpuFlag::Carry)) << 7;
+    s.cpu_mut().set_flag(CpuFlag::Carry, v & 1 != 0).set_nz(r);
+    r
+}
+
+/// Sets A and the N/Z flags from it.
+fn load_a<B: Bus>(s: &mut MachineBuffer<B>, v: u8) {
+    s.cpu_mut().set_accumulator(v).set_nz(v);
+}
+
 pub(crate) fn execute<B: Bus>(instr: Instruction, state: &CpuState, bus: &B) -> StepResult {
     let (family, op): (Family, Op<B>) = match instr.opcode {
         Opcode::LDA => (Family::Read, |m| {
@@ -315,20 +363,8 @@ pub(crate) fn execute<B: Bus>(instr: Instruction, state: &CpuState, bus: &B) -> 
             let v = m.operand_read();
             compare(m, m.cpu().accumulator(), v);
         }),
-        Opcode::INC => (Family::Rmw, |m| {
-            m.operand_rmw(|m, v| {
-                let r = v.wrapping_add(1);
-                m.cpu_mut().set_nz(r);
-                r
-            });
-        }),
-        Opcode::DEC => (Family::Rmw, |m| {
-            m.operand_rmw(|m, v| {
-                let r = v.wrapping_sub(1);
-                m.cpu_mut().set_nz(r);
-                r
-            });
-        }),
+        Opcode::INC => (Family::Rmw, |m| m.operand_rmw(inc)),
+        Opcode::DEC => (Family::Rmw, |m| m.operand_rmw(dec)),
         Opcode::INX => (Family::Implied, |m| {
             let r = m.cpu().register(CpuRegister::X).wrapping_add(1);
             m.cpu_mut().set_register(CpuRegister::X, r).set_nz(r);
@@ -345,37 +381,63 @@ pub(crate) fn execute<B: Bus>(instr: Instruction, state: &CpuState, bus: &B) -> 
             let r = m.cpu().register(CpuRegister::Y).wrapping_sub(1);
             m.cpu_mut().set_register(CpuRegister::Y, r).set_nz(r);
         }),
-        Opcode::ASL => (Family::Rmw, |m| {
+        Opcode::ASL => (Family::Rmw, |m| m.operand_rmw(asl)),
+        Opcode::LSR => (Family::Rmw, |m| m.operand_rmw(lsr)),
+        Opcode::ROL => (Family::Rmw, |m| m.operand_rmw(rol)),
+        Opcode::ROR => (Family::Rmw, |m| m.operand_rmw(ror)),
+        // Unofficial: a read-modify-write followed by an ALU op on the written-back byte.
+        Opcode::SLO => (Family::Rmw, |m| {
             m.operand_rmw(|m, v| {
-                let r = v << 1;
-                m.cpu_mut()
-                    .set_flag(CpuFlag::Carry, v & 0x80 != 0)
-                    .set_nz(r);
+                let r = asl(m, v);
+                load_a(m, m.cpu().accumulator() | r);
                 r
-            });
+            })
         }),
-        Opcode::LSR => (Family::Rmw, |m| {
+        Opcode::RLA => (Family::Rmw, |m| {
             m.operand_rmw(|m, v| {
-                let r = v >> 1;
-                m.cpu_mut().set_flag(CpuFlag::Carry, v & 1 != 0).set_nz(r);
+                let r = rol(m, v);
+                load_a(m, m.cpu().accumulator() & r);
                 r
-            });
+            })
         }),
-        Opcode::ROL => (Family::Rmw, |m| {
+        Opcode::SRE => (Family::Rmw, |m| {
             m.operand_rmw(|m, v| {
-                let r = v << 1 | u8::from(m.cpu().flag(CpuFlag::Carry));
-                m.cpu_mut()
-                    .set_flag(CpuFlag::Carry, v & 0x80 != 0)
-                    .set_nz(r);
+                let r = lsr(m, v);
+                load_a(m, m.cpu().accumulator() ^ r);
                 r
-            });
+            })
         }),
-        Opcode::ROR => (Family::Rmw, |m| {
+        Opcode::RRA => (Family::Rmw, |m| {
             m.operand_rmw(|m, v| {
-                let r = v >> 1 | u8::from(m.cpu().flag(CpuFlag::Carry)) << 7;
-                m.cpu_mut().set_flag(CpuFlag::Carry, v & 1 != 0).set_nz(r);
+                let r = ror(m, v);
+                add_with_carry(m, r);
                 r
-            });
+            })
+        }),
+        Opcode::DCP => (Family::Rmw, |m| {
+            m.operand_rmw(|m, v| {
+                let r = dec(m, v);
+                compare(m, m.cpu().accumulator(), r);
+                r
+            })
+        }),
+        Opcode::ISB => (Family::Rmw, |m| {
+            m.operand_rmw(|m, v| {
+                let r = inc(m, v);
+                add_with_carry(m, !r);
+                r
+            })
+        }),
+        // LDA and LDX at once.
+        Opcode::LAX => (Family::Read, |m| {
+            let v = m.operand_read();
+            m.cpu_mut().set_register(CpuRegister::X, v);
+            load_a(m, v);
+        }),
+        // Stores A & X; no flags.
+        Opcode::SAX => (Family::Store, |m| {
+            let v = m.cpu().accumulator() & m.cpu().register(CpuRegister::X);
+            m.operand_write(v);
         }),
         Opcode::BIT => (Family::Read, |m| {
             let v = m.operand_read();
@@ -1174,6 +1236,106 @@ mod tests {
         let unofficial = run(&[0x04, 0x10], &state_at(0x200), &mut MockBus::new());
         assert_eq!(unofficial.cycles().get(), 3);
         assert_eq!(effects(&unofficial), [Effect::Read { addr: 0x0010 }]);
+    }
+
+    #[test]
+    fn combined_rmw_ops_write_the_shifted_value_and_apply_the_alu_op() {
+        // (opcode, A, carry in, memory) -> (A, carry out, memory)
+        let cases: [(u8, u8, bool, u8, u8, bool, u8); 6] = [
+            (0x07, 0x01, false, 0x81, 0x03, true, 0x02), // SLO: ASL then ORA
+            (0x27, 0xFF, true, 0x40, 0x81, false, 0x81), // RLA: ROL then AND
+            (0x47, 0x0F, false, 0x03, 0x0E, true, 0x01), // SRE: LSR then EOR
+            (0x67, 0x10, true, 0x02, 0x91, false, 0x81), // RRA: ROR then ADC (carry from ROR)
+            (0xC7, 0x05, false, 0x06, 0x05, true, 0x05), // DCP: DEC then CMP
+            (0xE7, 0x10, true, 0x0E, 0x01, true, 0x0F),  // ISB: INC then SBC
+        ];
+        for (opcode, a, carry, mem, want_a, want_carry, want_mem) in cases {
+            let mut bus = MockBus::new();
+            bus.load(0x10, &[mem]);
+            let mut state = state_at(0x200);
+            state.accumulator = a;
+            state.set_flag(CpuFlag::Carry, carry);
+            let result = run(&[opcode, 0x10], &state, &mut bus);
+            assert_eq!(result.state().accumulator, want_a, "A after {opcode:#04X}");
+            assert_eq!(
+                flag(&result, CpuFlag::Carry),
+                want_carry,
+                "C after {opcode:#04X}"
+            );
+            assert_eq!(
+                effects(&result).last(),
+                Some(&Effect::Write {
+                    addr: 0x10,
+                    value: want_mem
+                }),
+                "memory after {opcode:#04X}"
+            );
+            assert_eq!(result.cycles().get(), 5);
+        }
+    }
+
+    #[test]
+    fn dcp_sets_zero_when_a_equals_the_decremented_value() {
+        let mut bus = MockBus::new();
+        bus.load(0x10, &[0x06]);
+        let mut state = state_at(0x200);
+        state.accumulator = 0x05;
+        let result = run(&[0xC7, 0x10], &state, &mut bus);
+        assert!(flag(&result, CpuFlag::Zero));
+        assert_eq!(result.state().accumulator, 0x05, "DCP never changes A");
+    }
+
+    #[test]
+    fn combined_rmw_abs_y_takes_seven_cycles_and_does_the_dummy_read() {
+        let mut bus = MockBus::new();
+        let mut state = state_at(0x200);
+        state.y = 0x20;
+        let result = run(&[0x1B, 0xF0, 0x12], &state, &mut bus);
+        assert_eq!(result.cycles().get(), 7);
+        assert_eq!(effects(&result)[0], Effect::Read { addr: 0x1210 });
+    }
+
+    #[test]
+    fn lax_loads_a_and_x_and_sax_stores_their_and() {
+        let mut bus = MockBus::new();
+        bus.load(0x10, &[0x80]);
+        let lax = run(&[0xA7, 0x10], &state_at(0x200), &mut bus);
+        assert_eq!((lax.state().accumulator, lax.state().x), (0x80, 0x80));
+        assert!(flag(&lax, CpuFlag::Negative));
+
+        let mut state = state_at(0x200);
+        state.accumulator = 0b1100;
+        state.x = 0b1010;
+        let sax = run(&[0x87, 0x20], &state, &mut bus);
+        assert_eq!(
+            effects(&sax),
+            [Effect::Write {
+                addr: 0x20,
+                value: 0b1000
+            }]
+        );
+        assert_eq!(sax.state().accumulator, 0b1100);
+    }
+
+    #[test]
+    fn unofficial_sbc_eb_matches_the_official_sbc() {
+        let mut state = state_at(0x200);
+        state.accumulator = 0x50;
+        state.set_flag(CpuFlag::Carry, true);
+        let official = run(&[0xE9, 0x10], &state, &mut MockBus::new());
+        let unofficial = run(&[0xEB, 0x10], &state, &mut MockBus::new());
+        let (o, u) = (official.state(), unofficial.state());
+        assert_eq!(o.accumulator(), u.accumulator());
+        assert_eq!(o.pc(), u.pc());
+        for f in [
+            CpuFlag::Carry,
+            CpuFlag::Zero,
+            CpuFlag::Overflow,
+            CpuFlag::Negative,
+        ] {
+            assert_eq!(o.flag(f), u.flag(f));
+        }
+        assert_eq!(official.cycles().get(), unofficial.cycles().get());
     }
 
     #[test]
