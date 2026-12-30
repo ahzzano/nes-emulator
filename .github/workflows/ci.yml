@@ -24,4 +24,4 @@ jobs:
           -D warnings
           -A dead_code -A unused
           -A clippy::new_without_default -A clippy::match_single_binding
-      - run: cargo test
+      - run: cargo test --no-fail-fast
