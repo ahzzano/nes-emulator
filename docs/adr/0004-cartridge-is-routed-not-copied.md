@@ -7,4 +7,4 @@ The loader returns a `Cartridge` that implements `Bus`, and `SystemBus` sends `$
 ## Considered Options
 
 - **Copy PRG-ROM into `Memory` at `$8000`**: dropped. It works for NROM only and breaks the first bank-switched mapper.
-- **`Box<dyn Mapper>` now**: deferred. NROM is the only board, and an enum is easier to include in save states (ADR 0001) than a trait object.
+- **`Box<dyn Mapper>` now**: deferred. There are only two boards (NROM, MMC1), and an enum is easier to include in save states (ADR 0001) than a trait object.
