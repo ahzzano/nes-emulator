@@ -13,6 +13,8 @@
 | **Store** | The fourth phase: `NES::store(&mut self, &StepResult)` replays the effects in recorded order, then sets `CpuState` to the result's state and cycle count. |
 | **NES** | The top-level struct (the *Machine* in ADR 0001). Owns the `Cpu` and `SystemBus`; `step` runs one instruction and `cycles` forwards the CPU's cycle count. *Planned:* owns the Ppu and Apu, adds DMA stall cycles, routes interrupt lines, ticks PPU/APU. |
 | **Tick** | *Planned, not in code.* Advance the PPU (3 dots per CPU cycle, NTSC) or APU (1 per CPU cycle). No step/store; they mutate themselves. |
+| **Dot** | *Planned, not in code.* The PPU's unit of time, one pixel clock. A scanline is 341 dots and an NTSC frame is 262 scanlines. |
+| **Framebuffer** | *Planned, not in code.* The PPU's 256x240 picture, one NES palette index per pixel, not RGB. |
 | **Backend** | *Planned, not in code.* Presentation layer (Raylib, SDL): `present(&Framebuffer)`, `queue_audio(&[f32])`, `poll_input()`. The core never imports it. |
 | **Save state** | *Planned, not in code.* Whole-machine snapshot (CPU, RAM, PPU, APU, mapper) taken only between instructions. Header: magic + version + ROM CRC32. Excludes framebuffer and audio buffer. |
 | **RawOpcode** | The opcode byte as fetched, before decoding. `Opcode`, `AddressingMode` and `Cycles` each convert from it with `TryFrom<RawOpcode>`; `RawOpcode::to_instruction(&state, &bus)` builds the **Instruction**, which owns its resolved **Operand**. |
@@ -25,8 +27,8 @@
 | **Op** | The per-instruction logic, `fn(&mut MachineBuffer<B>)`. Reads and writes its own operand; takes and returns no byte. |
 | **Family** | How an instruction touches the bus (`Read`, `Store`, `Rmw`, `Implied`, `Control`, `Branch`). Owns the dummy reads, cycle penalties and the `StepResult`; the `Op` owns everything else. |
 | **iNES** | The `.nes` ROM file format: a 16-byte header (sizes, mapper number, mirroring, battery flag), an optional 512-byte trainer, PRG-ROM, then CHR-ROM. NES 2.0 is a different, extended header and is rejected. |
-| **Cartridge** | The game board as the CPU sees it. Plugged into the **Bus**, which sends it the CPU addresses `$8000-$FFFF`. A 16 KiB PRG-ROM repeats across that range. Writes are ignored. |
+| **Cartridge** | The game board as the CPU sees it. Plugged into the **Bus**, which sends it the CPU addresses `$8000-$FFFF`. A 16 KiB PRG-ROM repeats across that range. Writes never change the ROM; they go to the **Mapper**. |
 | **PRG-ROM** | The cartridge's program code and read-only data. The CPU reads it. Sized in 16 KiB units in the header. |
 | **CHR** | The cartridge's graphics tiles. Only the PPU reads them. CHR-ROM is fixed on the board; a header size of 0 means CHR-RAM, which the game fills at runtime. Sized in 8 KiB units. |
 | **PRG-RAM** | Optional work RAM on the cartridge at `$6000-$7FFF`, battery-backed when the header says so. The loader reads its size (0 means 8 KiB); nothing uses it yet. |
-| **Mapper** | *Planned, not in code.* The board logic that decides which part of a large PRG-ROM or CHR is visible, switched by CPU writes to `$8000+`. Only the fixed layout of mapper 0 (NROM) exists today, inside **Cartridge**. |
+| **Mapper** | The board logic that decides which part of PRG-ROM is visible, switched by CPU writes to `$8000+`. Mapper 0 (NROM) is fixed; mapper 1 (MMC1) switches PRG banks. *Planned:* CHR banks, mirroring, 512 KiB PRG, and ignoring MMC1 writes on consecutive cycles. |
