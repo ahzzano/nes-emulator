@@ -28,6 +28,13 @@ fn message(nes: &NES) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Where a hung ROM is looping: the PC and the instruction bytes there.
+fn location(nes: &NES) -> String {
+    let pc = nes.cpu().context().pc();
+    let bytes = [0, 1, 2].map(|i| nes.bus().peek(pc.wrapping_add(i)));
+    format!("PC ${pc:04X}: {bytes:02X?}")
+}
+
 #[test]
 fn blargg_cpu_rom() {
     let rom = include_bytes!("roms/blargg/cpu.nes");
@@ -44,7 +51,8 @@ fn blargg_cpu_rom() {
         }
         assert!(
             nes.cycles().get() < CYCLE_LIMIT,
-            "timed out: {}",
+            "timed out at {}; message: {:?}",
+            location(&nes),
             message(&nes)
         );
         nes.step().expect("Cpu Error");
