@@ -1,2 +1,7 @@
 #!/bin/sh
-exec cargo fmt --check
+# The same checks as CI. Keep the clippy flags in step with .github/workflows/ci.yml.
+set -e
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings \
+    -A dead_code -A unused \
+    -A clippy::new_without_default -A clippy::match_single_binding
