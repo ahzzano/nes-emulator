@@ -3,7 +3,7 @@
 use crate::{
     bus::{Bus, BusBuffer},
     cpu::{
-        AddressingMode, CpuFlag, CpuRegister, CpuState, InstructionLength, StepResult,
+        AddressingMode, CpuFlag, CpuRegister, CpuState, Cycles, InstructionLength, StepResult,
         instructions::{Instruction, Opcode},
         operand::Operand,
     },
@@ -282,6 +282,27 @@ fn ror<B: Bus>(s: &mut MachineBuffer<B>, v: u8) -> u8 {
     let r = v >> 1 | u8::from(s.cpu().flag(CpuFlag::Carry)) << 7;
     s.cpu_mut().set_flag(CpuFlag::Carry, v & 1 != 0).set_nz(r);
     r
+}
+
+pub(crate) fn nmi<B: Bus>(state: &CpuState, bus: &B) -> StepResult {
+    let mut state = *state;
+    let mut buffer = BusBuffer::new(bus);
+    let mut m = MachineBuffer::new(&mut state, &mut buffer, Operand::None);
+
+    let [lo, hi] = m.cpu().pc().to_le_bytes();
+    let flags = m.cpu().flags_for_push(false);
+    m.stack_push(hi);
+    m.stack_push(lo);
+    m.stack_push(flags);
+
+    let vector = u16::from_le_bytes([m.bus().peek(0xFFFA), m.bus().peek(0xFFFB)]);
+    m.cpu_mut()
+        .set_flag(CpuFlag::InterruptDisable, true)
+        .set_pc(vector);
+
+    StepResult::builder(state, Cycles(7))
+        .with_effects(buffer.effects())
+        .build()
 }
 
 pub(crate) fn execute<B: Bus>(instr: Instruction, state: &CpuState, bus: &B) -> StepResult {

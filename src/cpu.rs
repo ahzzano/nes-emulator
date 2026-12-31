@@ -216,14 +216,18 @@ impl Cpu {
         interrupt: Option<Interrupt>,
     ) -> Result<StepResult, CpuError> {
         // Dropping it silently would lose NMIs once the PPU exists.
-        assert!(interrupt.is_none(), "interrupts are not implemented yet");
-        let current = self.fetch(bus);
-        let decoded = self
-            .decode(RawOpcode(current), bus)
-            .map_err(CpuError::DecodeError)?;
-        let result = self.execute(decoded, bus);
+        match interrupt {
+            Some(Interrupt::NMI) => Ok(executor::nmi(&self.state, bus)),
+            None => {
+                let current = self.fetch(bus);
+                let decoded = self
+                    .decode(RawOpcode(current), bus)
+                    .map_err(CpuError::DecodeError)?;
+                let result = self.execute(decoded, bus);
 
-        Ok(result)
+                Ok(result)
+            }
+        }
     }
 }
 
@@ -425,7 +429,10 @@ impl StepResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bus::SystemBus;
+    use crate::{
+        bus::{Effect, SystemBus},
+        cpu::test_support::{MockBus, state_at},
+    };
 
     fn bus_with_reset_vector(target: u16) -> SystemBus {
         let mut bus = SystemBus::new();
@@ -433,13 +440,6 @@ mod tests {
         bus.write(RESET_VECTOR, lo);
         bus.write(RESET_VECTOR + 1, hi);
         bus
-    }
-
-    #[test]
-    #[should_panic(expected = "interrupts are not implemented")]
-    fn step_refuses_an_interrupt_instead_of_dropping_it() {
-        let bus = bus_with_reset_vector(0x8000);
-        let _ = Cpu::new(&bus).step(&bus, Some(Interrupt::NMI));
     }
 
     #[test]
@@ -502,5 +502,69 @@ mod tests {
         state.restore_flags(0xFF);
         assert_eq!(u8::from(state.flags), 0b1100_1111);
         assert_eq!(state.flags_for_push(false), 0xEF);
+    }
+
+    fn nmi_from(state: CpuState) -> StepResult {
+        let mut bus = MockBus::new();
+        bus.load(0xFFFA, &[0x34, 0x12]);
+        let mut cpu = Cpu::new(&bus);
+        cpu.apply(state);
+        cpu.step(&bus, Some(Interrupt::NMI)).unwrap()
+    }
+
+    #[test]
+    fn nmi_pushes_pc_and_flags_then_jumps_through_the_vector() {
+        let mut state = state_at(0xABCD);
+        state
+            .set_sp(0xFD)
+            .set_flag(CpuFlag::InterruptDisable, false)
+            .set_flag(CpuFlag::Carry, true);
+
+        let result = nmi_from(state);
+
+        let pushed: Vec<Effect> = result.effects().iter().copied().collect();
+        assert_eq!(
+            pushed,
+            [
+                Effect::Write {
+                    addr: 0x01FD,
+                    value: 0xAB
+                },
+                Effect::Write {
+                    addr: 0x01FC,
+                    value: 0xCD
+                },
+                // Bit 5 and Carry set; B and the old I flag clear.
+                Effect::Write {
+                    addr: 0x01FB,
+                    value: 0b0010_0001
+                },
+            ]
+        );
+        assert_eq!(result.state().pc(), 0x1234);
+        assert_eq!(result.state().sp(), 0xFA);
+        assert!(result.state().flag(CpuFlag::InterruptDisable));
+        assert!(result.state().flag(CpuFlag::Carry));
+        assert_eq!(result.cycles().get(), 7);
+        assert_eq!(result.state().cycles().get(), 7);
+    }
+
+    #[test]
+    fn nmi_is_taken_with_interrupts_disabled_and_wraps_the_stack() {
+        let mut state = state_at(0x8000);
+        state.set_sp(0x00).set_flag(CpuFlag::InterruptDisable, true);
+
+        let result = nmi_from(state);
+
+        let addrs: Vec<u16> = result
+            .effects()
+            .iter()
+            .map(|effect| match *effect {
+                Effect::Read { addr } | Effect::Write { addr, .. } => addr,
+            })
+            .collect();
+        assert_eq!(addrs, [0x0100, 0x01FF, 0x01FE]);
+        assert_eq!(result.state().pc(), 0x1234);
+        assert_eq!(result.state().sp(), 0xFD);
     }
 }
