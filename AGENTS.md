@@ -10,6 +10,7 @@ An NES Emulator written in Rust
 ## Rules 
 
 1. Avoid writing files that reach up to 1000+ lines. This is a sign that things in the module should be split up
+2. Prefer self-documenting code over writing comments unless it's to explain a design decision or track something
 
 ## Resources 
 
@@ -28,4 +29,6 @@ When implementing certain things, always consult the technical documentation
 
 ## Checks
 
-CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test`. Run the same before finishing.
+Before finishing, run the commands in `.github/workflows/ci.yml` with the same flags.
+
+A pre-commit hook in `.githooks/` checks formatting. Enable it once per clone: `git config core.hooksPath .githooks`.
