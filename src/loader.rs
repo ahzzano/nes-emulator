@@ -1,4 +1,5 @@
-use std::{error::Error, fmt, fs, io};
+use std::error::Error;
+use std::{fmt, fs, io};
 
 use crate::bus::Bus;
 
@@ -9,20 +10,140 @@ const TRAINER_SIZE: usize = 512;
 
 pub struct Cartridge {
     prog: Vec<u8>,
-    #[expect(dead_code, reason = "read by the PPU once it exists")]
     chr: Vec<u8>,
+    chr_is_ram: bool,
+    mirroring: Mirroring,
+    mapper: Mapper,
 }
 
 /// First CPU address the cartridge's PRG-ROM answers to.
 const PRG_BASE: u16 = 0x8000;
 
+enum Mapper {
+    Nrom,
+    Mmc1(Mmc1),
+}
+
+impl Mapper {
+    /// Position in PRG-ROM of a CPU address in `$8000-$FFFF`, before wrapping to the ROM size.
+    fn prg_offset(&self, addr: u16, prg_len: usize) -> usize {
+        match self {
+            Mapper::Nrom => usize::from(addr - PRG_BASE),
+            Mapper::Mmc1(mmc1) => mmc1.prg_offset(addr, prg_len),
+        }
+    }
+
+    fn write(&mut self, addr: u16, value: u8) {
+        match self {
+            Mapper::Nrom => {}
+            Mapper::Mmc1(mmc1) => mmc1.write(addr, value),
+        }
+    }
+}
+
+/// The marker bit reaching bit 0 means the next write is the fifth.
+const SHIFT_EMPTY: u8 = 0x10;
+
+/// Control register bits selecting PRG mode 3: switch `$8000`, fix the last bank at `$C000`.
+const PRG_MODE_FIX_LAST: u8 = 0x0C;
+
+struct Mmc1 {
+    shift: u8,
+    control: u8,
+    prg: u8,
+}
+
+impl Default for Mmc1 {
+    fn default() -> Self {
+        // The reset vector must be visible at power-on, so the last bank starts fixed.
+        Self {
+            shift: SHIFT_EMPTY,
+            control: PRG_MODE_FIX_LAST,
+            prg: 0,
+        }
+    }
+}
+
+impl Mmc1 {
+    // Planned: hardware ignores a data write on the cycle after another write (the second
+    // write of a read-modify-write). `Bus::write` carries no timing, so it is shifted in.
+    fn write(&mut self, addr: u16, value: u8) {
+        if value & 0x80 != 0 {
+            self.shift = SHIFT_EMPTY;
+            self.control |= PRG_MODE_FIX_LAST;
+            return;
+        }
+        let full = self.shift & 1 != 0;
+        self.shift = (self.shift >> 1) | ((value & 1) << 4);
+        if full {
+            match addr {
+                0x8000..=0x9FFF => self.control = self.shift,
+                0xE000.. => self.prg = self.shift,
+                _ => {} // CHR banks: add with the PPU
+            }
+            self.shift = SHIFT_EMPTY;
+        }
+    }
+
+    fn prg_offset(&self, addr: u16, prg_len: usize) -> usize {
+        let selected = usize::from(self.prg & 0x0F);
+        // Capped to the first 256 KiB: 512 KiB boards pick the half with a CHR register bit.
+        let last = (prg_len / PRG_UNIT).saturating_sub(1).min(15);
+        let high = addr >= 0xC000;
+        let bank = match (self.control >> 2) & 3 {
+            0 | 1 => (selected & !1) | usize::from(high),
+            2 if high => selected,
+            2 => 0,
+            _ if high => last,
+            _ => selected,
+        };
+        bank * PRG_UNIT + usize::from(addr & 0x3FFF)
+    }
+}
+
+impl TryFrom<u8> for Mapper {
+    type Error = RomError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Mapper::Nrom),
+            1 => Ok(Mapper::Mmc1(Mmc1::default())),
+            _ => Err(RomError::UnsupportedMapper(value)),
+        }
+    }
+}
+
+/// The PPU's side of the board: CHR at `$0000-$1FFF` and the nametable wiring.
+/// Planned: MMC1 CHR banks and mirroring control; only the first 8 KiB and the header's mirroring are used.
+impl Cartridge {
+    pub fn mirroring(&self) -> Mirroring {
+        self.mirroring
+    }
+
+    pub fn chr_peek(&self, addr: u16) -> u8 {
+        self.chr.get(usize::from(addr)).copied().unwrap_or(0)
+    }
+
+    /// Ignored on CHR-ROM.
+    pub fn chr_write(&mut self, addr: u16, value: u8) {
+        if let Some(byte) = self
+            .chr
+            .get_mut(usize::from(addr))
+            .filter(|_| self.chr_is_ram)
+        {
+            *byte = value;
+        }
+    }
+}
+
 impl Bus for Cartridge {
     fn peek(&self, addr: u16) -> u8 {
-        let Some(offset) = addr.checked_sub(PRG_BASE) else {
+        if addr < PRG_BASE {
             return 0; // below $8000: open bus, same as the rest of `SystemBus`
-        };
+        }
+        let offset = self.mapper.prg_offset(addr, self.prog.len());
         // `checked_rem` is `None` only for an empty PRG-ROM.
-        match (offset as usize).checked_rem(self.prog.len()) {
+        match offset.checked_rem(self.prog.len()) {
             Some(i) => self.prog[i],
             None => 0,
         }
@@ -32,8 +153,12 @@ impl Bus for Cartridge {
         self.peek(addr)
     }
 
-    /// ROM ignores writes. Mappers with bank registers will use this later.
-    fn write(&mut self, _addr: u16, _value: u8) {}
+    /// ROM is never changed; a mapper may treat the write as a bank-switch command.
+    fn write(&mut self, addr: u16, value: u8) {
+        if addr >= PRG_BASE {
+            self.mapper.write(addr, value);
+        }
+    }
 }
 
 pub struct INesLoader {
@@ -88,7 +213,7 @@ pub enum RomError {
     BadRom,
     BadHeader,
     Nes2Unsupported,
-    /// Only mapper 0 (NROM) is implemented.
+    /// Only mappers 0 (NROM) and 1 (MMC1) are implemented.
     UnsupportedMapper(u8),
 }
 
@@ -168,12 +293,12 @@ impl RomLoader for INesLoader {
     }
 
     fn get_cartridge(self) -> Result<Cartridge, RomError> {
-        if self.mapper != 0 {
-            return Err(RomError::UnsupportedMapper(self.mapper));
-        }
         Ok(Cartridge {
             prog: self.program_data,
-            chr: self.chr_data.unwrap_or_default(),
+            chr_is_ram: self.chr_data.is_none(),
+            chr: self.chr_data.unwrap_or_else(|| vec![0; CHR_UNIT]),
+            mirroring: self.mirroring,
+            mapper: self.mapper.try_into()?,
         })
     }
 }
@@ -233,8 +358,70 @@ mod tests {
         assert_eq!(cart.peek(0x8000), 0x11);
     }
 
+    /// MMC1 cartridge whose 16 KiB PRG banks are each filled with their own number.
+    fn mmc1_with_8_banks() -> Cartridge {
+        let mut data = rom(8, 0, 0x10);
+        for (bank, bytes) in (0u8..).zip(data[16..].chunks_mut(PRG_UNIT)) {
+            bytes.fill(bank);
+        }
+        INesLoader::parse(&data).unwrap().get_cartridge().unwrap()
+    }
+
+    /// Loads a 5-bit register one bit per write, lowest first.
+    fn load_register(cart: &mut Cartridge, addr: u16, value: u8) {
+        for bit in 0..5 {
+            cart.write(addr, value >> bit);
+        }
+    }
+
+    fn visible_banks(cart: &Cartridge) -> (u8, u8) {
+        (cart.peek(0x8000), cart.peek(0xC000))
+    }
+
     #[test]
-    fn get_cartridge_rejects_mappers_other_than_nrom() {
+    fn mmc1_powers_on_with_the_last_bank_fixed_high() {
+        assert_eq!(visible_banks(&mmc1_with_8_banks()), (0, 7));
+    }
+
+    #[test]
+    fn mmc1_switches_banks_according_to_the_prg_mode() {
+        let mut cart = mmc1_with_8_banks();
+        load_register(&mut cart, 0xE000, 3);
+        assert_eq!(visible_banks(&cart), (3, 7));
+
+        load_register(&mut cart, 0x8000, 0b01000); // fix first, switch high
+        assert_eq!(visible_banks(&cart), (0, 3));
+
+        load_register(&mut cart, 0x8000, 0b00000); // 32 KiB, low bit ignored
+        assert_eq!(visible_banks(&cart), (2, 3));
+
+        load_register(&mut cart, 0x8000, 0b00100); // mode 1 behaves like mode 0
+        assert_eq!(visible_banks(&cart), (2, 3));
+    }
+
+    #[test]
+    fn mmc1_reset_write_drops_partial_bits_and_restores_mode_3() {
+        let mut cart = mmc1_with_8_banks();
+        load_register(&mut cart, 0x8000, 0b00000);
+        cart.write(0xE000, 1);
+        cart.write(0xE000, 1);
+        cart.write(0x8000, 0x80);
+        load_register(&mut cart, 0xE000, 4);
+        assert_eq!(visible_banks(&cart), (4, 7));
+    }
+
+    #[test]
+    fn mmc1_prg_banks_ignore_chr_registers_and_writes_below_8000() {
+        let mut cart = mmc1_with_8_banks();
+        load_register(&mut cart, 0xE000, 3);
+        load_register(&mut cart, 0xA000, 5);
+        load_register(&mut cart, 0xC000, 6);
+        load_register(&mut cart, 0x6000, 1);
+        assert_eq!(visible_banks(&cart), (3, 7));
+    }
+
+    #[test]
+    fn get_cartridge_rejects_unsupported_mappers() {
         let loader = INesLoader::parse(&rom(1, 0, 0x40)).unwrap(); // mapper 4
         let err = loader.get_cartridge().err().unwrap();
         assert!(matches!(err, RomError::UnsupportedMapper(4)));

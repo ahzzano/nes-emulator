@@ -1,4 +1,4 @@
-use crate::{loader::Cartridge, memory::Memory};
+use crate::{loader::Cartridge, memory::Memory, ppu::PPU};
 
 pub trait Bus {
     /// Side-effect-free read. What `step` uses. Open bus if unmapped.
@@ -101,6 +101,7 @@ impl<'a, B: Bus> BusBuffer<'a, B> {
 pub struct SystemBus {
     memory: Memory,
     cartridge: Option<Cartridge>,
+    ppu: PPU,
 }
 
 impl Default for SystemBus {
@@ -114,6 +115,7 @@ impl SystemBus {
         Self {
             memory: Memory::default(),
             cartridge: None,
+            ppu: PPU::default(),
         }
     }
 
@@ -130,6 +132,7 @@ impl Bus for SystemBus {
     fn peek(&self, addr: u16) -> u8 {
         match (addr, &self.cartridge) {
             (0x8000..=0xFFFF, Some(cart)) => cart.peek(addr),
+            (0x2000..=0x3FFF, cart) => self.ppu.peek_register(addr, cart.as_ref()),
             _ => self.memory.peek(addr),
         }
     }
@@ -137,6 +140,7 @@ impl Bus for SystemBus {
     fn read(&mut self, addr: u16) -> u8 {
         match (addr, self.cartridge.as_mut()) {
             (0x8000..=0xFFFF, Some(cart)) => cart.read(addr),
+            (0x2000..=0x3FFF, cart) => self.ppu.read_register(addr, cart.as_deref()),
             _ => self.memory.read(addr),
         }
     }
@@ -144,6 +148,7 @@ impl Bus for SystemBus {
     fn write(&mut self, addr: u16, value: u8) {
         match (addr, self.cartridge.as_mut()) {
             (0x8000..=0xFFFF, Some(cart)) => cart.write(addr, value),
+            (0x2000..=0x3FFF, cart) => self.ppu.write_register(addr, value, cart),
             _ => self.memory.write(addr, value),
         }
     }
